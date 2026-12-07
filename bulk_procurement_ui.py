@@ -1,0 +1,212 @@
+from datetime import date
+from PySide6.QtCore import Qt, QDate
+from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QLineEdit,QComboBox,QSpinBox,QDateEdit,QPushButton,QTableWidget,QTableWidgetItem,QAbstractItemView,QHeaderView,QMessageBox,QCheckBox,QInputDialog)
+from procurement_requirements import search_requirements, load_standard_lead_times, requirement_delivery_deadline
+from working_calendar import WorkingCalendar
+from bulk_procurement_candidates import minimum_quantity, save_minimum, evaluate, list_drafts, save_draft, load_draft, rename_draft, delete_draft, unavailable_requirements
+import sqlite3
+from bulk_procurement_orders import preview_registration, register_bulk_order, list_bulk_orders, order_details
+
+
+class DraftDialog(QDialog):
+    confirm_discard = None
+    def reject(self):
+        if self.confirm_discard is None or self.confirm_discard(): super().reject()
+    def closeEvent(self, event):
+        if self.confirm_discard is None or self.confirm_discard():
+            self.done(QDialog.Rejected); event.accept()
+        else: event.ignore()
+
+
+def show_candidates(parent, conn):
+    dlg=DraftDialog(parent); dlg.setWindowTitle('まとめ手配候補の選択'); dlg.resize(1100,650)
+    root=QVBoxLayout(dlg)
+    note=QLabel('部品表の必要数量を比較します。残所要量・設備能力・引当は未計算です。検討案の保存と正式なまとめ手配計画の登録は別操作です。発注・製作指示・引当は未接続です。'); note.setWordWrap(True); root.addWidget(note)
+    drafts=QComboBox(); draft_name=QLineEdit(); draft_name.setPlaceholderText('検討案名')
+    read=QPushButton('読込'); new=QPushButton('新規保存'); update=QPushButton('上書き保存'); update.setEnabled(False)
+    rename=QPushButton('名称変更'); remove=QPushButton('削除')
+    bar=QHBoxLayout(); bar.addWidget(QLabel('保存済み検討案')); bar.addWidget(drafts,1); bar.addWidget(read); bar.addWidget(rename); bar.addWidget(remove); root.addLayout(bar)
+    bar=QHBoxLayout(); bar.addWidget(draft_name,1); bar.addWidget(new); bar.addWidget(update); root.addLayout(bar)
+    all_rows=search_requirements(conn)
+    blocked=unavailable_requirements(conn)
+    search=QLineEdit(); search.setPlaceholderText('品番の部分一致'); combo=QComboBox()
+    bar=QHBoxLayout(); bar.addWidget(QLabel('品番検索')); bar.addWidget(search); bar.addWidget(combo,1); root.addLayout(bar)
+    bar=QHBoxLayout(); minimum=QSpinBox(); minimum.setRange(0,2147483647); minimum.setSpecialValueText('未設定'); save=QPushButton('最小個数を保存'); standard=QLabel(); bar.addWidget(QLabel('最小まとめ手配個数')); bar.addWidget(minimum); bar.addWidget(save); bar.addWidget(standard,1); root.addLayout(bar)
+    table=QTableWidget(0,8); table.setHorizontalHeaderLabels(['選択','製番','組立工程','必要数量','部品集結日','納品期限','未手配以外の工程数','選択可否・手配先']); table.setEditTriggers(QAbstractItemView.NoEditTriggers); table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive); root.addWidget(table,1)
+    bar=QHBoxLayout(); select=QPushButton('全件選択'); clear=QPushButton('全選択解除'); bar.addWidget(select); bar.addWidget(clear); bar.addStretch(); root.addLayout(bar)
+    bar=QHBoxLayout(); start=QDateEdit(QDate.currentDate()); start.setCalendarPopup(True); start.setDisplayFormat('yyyy/MM/dd'); duration=QSpinBox(); duration.setRange(0,36500); duration.setSpecialValueText('未確認'); bar.addWidget(QLabel('生産可能開始日')); bar.addWidget(start); bar.addWidget(QLabel('選択数量の必要稼働日数')); bar.addWidget(duration); root.addLayout(bar)
+    conditions=QLabel(); conditions.setWordWrap(True); root.addWidget(conditions)
+    result=QLabel(); result.setWordWrap(True); result.setStyleSheet('font-weight:bold; font-size:15px;'); root.addWidget(result)
+    history=QLabel(); history.setWordWrap(True); root.addWidget(history)
+    actions=QHBoxLayout(); register=QPushButton('まとめ手配を正式登録'); actions.addWidget(register); actions.addStretch(); close=QPushButton('閉じる'); close.clicked.connect(dlg.reject); actions.addWidget(close); root.addLayout(actions)
+    active_id=None; active_part=None; restoring=False; baseline=None
+    def fingerprint():
+        return (combo.currentText(),tuple(r[0] for r,c in zip(rows,checks) if c.isEnabled() and c.isChecked()),start.date().toString('yyyy-MM-dd'),duration.value(),draft_name.text())
+    def confirm_discard():
+        if baseline is None or fingerprint()==baseline: return True
+        return QMessageBox.question(dlg,'未保存の検討内容','未保存の変更を破棄しますか？',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes
+    dlg.confirm_discard=confirm_discard
+    rows=[]; checks=[]
+    def calculate(*_):
+        register.setEnabled(False)
+        chosen=[r for r,c in zip(rows,checks) if c.isEnabled() and c.isChecked()]
+        if not chosen: conditions.clear(); result.setText('対象部品を選択してください。' if any(c.isEnabled() for c in checks) else '選択可能な部品がありません。手配先・選択不可理由を確認してください。'); return
+        try:
+            q,d,a,s,state=evaluate(chosen, minimum_quantity(conn,combo.currentText()), start.date().toPython(), duration.value() or None, WorkingCalendar.load(conn))
+            m=minimum_quantity(conn,combo.currentText()); n=duration.value()
+            qc='未設定' if m is None else ('成立' if q>=m else '数量不足')
+            dc='未確認' if a is None or not n else ('成立' if a>=n else '日数不足')
+            conditions.setText(f'数量条件：{q} / {m if m is not None else "—"}個（{qc}）   日程条件：{a if a is not None else "—"} / {n or "—"}日（{dc}）')
+            result.setText(f'選択数量：{q}個 ／ 最早納品期限：{d or "未設定"} ／ 確保可能稼働日数：{a if a is not None else "—"} ／ 必要着手日：{s or "—"}\n{state}')
+            if state.startswith('まとめ手配候補'):
+                try:
+                    preview_registration(conn,chosen,start.date().toPython(),n,draft_name.text())
+                    register.setEnabled(True)
+                except (ValueError,sqlite3.Error) as e:
+                    result.setText(result.text().rsplit('\n',1)[0]+'\n登録不可：'+str(e))
+        except (ValueError,sqlite3.Error) as e: conditions.clear(); result.setText(str(e))
+    def changed(*_):
+        if not restoring: duration.setValue(0)
+        calculate()
+    def load(*_):
+        nonlocal active_id,active_part
+        part=combo.currentText()
+        if not restoring and active_part is not None and part!=active_part:
+            active_id=None; active_part=None; update.setEnabled(False); history.clear(); draft_name.clear()
+        rows[:]=[r for r in all_rows if r[5]==part]; checks.clear(); table.setRowCount(0); table.setRowCount(len(rows)); cal=WorkingCalendar.load(conn)
+        minimum.setValue(minimum_quantity(conn,part) or 0); lt,state=load_standard_lead_times(conn,[part])[part]; standard.setText(f'標準合計LT：{lt if lt is not None else "—"}日（{state}）')
+        for i,r in enumerate(rows):
+            c=QCheckBox(); checks.append(c); table.setCellWidget(i,0,c); c.setEnabled(r[0] not in blocked and not r[14] and r[11] not in ('完了','保留')); c.toggled.connect(changed)
+            for j,v in enumerate([r[2],r[4],r[7],r[10],requirement_delivery_deadline(r[10],cal),r[14],blocked.get(r[0], '個別手配進行済み・完了・保留' if not c.isEnabled() else '選択可能')],1): table.setItem(i,j,QTableWidgetItem(str(v if v is not None else '—')))
+        table.resizeColumnsToContents(); changed()
+    def filter_parts(*_):
+        combo.blockSignals(True); combo.clear(); combo.addItems(sorted({r[5] for r in all_rows if search.text().casefold() in r[5].casefold()})); combo.blockSignals(False); load()
+    def save_setting():
+        try: save_minimum(conn,combo.currentText(),minimum.value()); calculate(); QMessageBox.information(dlg,'保存','最小まとめ手配個数を保存しました。')
+        except (ValueError,sqlite3.Error) as e: QMessageBox.warning(dlg,'保存不可',str(e))
+    def refresh_drafts(target=None):
+        drafts.clear()
+        for did,name,part,updated in list_drafts(conn):
+            drafts.addItem(f'{name} / {part} / {updated}',did)
+        if target is not None: drafts.setCurrentIndex(drafts.findData(target))
+    def draft_buttons(*_):
+        enabled=drafts.currentData() is not None
+        for button in (read,rename,remove): button.setEnabled(enabled)
+    drafts.currentIndexChanged.connect(draft_buttons)
+    def rename_selected():
+        nonlocal baseline
+        did=drafts.currentData()
+        if did is None: return
+        try:
+            old=next((r[1] for r in list_drafts(conn) if r[0]==did),None)
+            if old is None: raise ValueError('検討案が見つかりません。')
+            name,ok=QInputDialog.getText(dlg,'検討案の名称変更','新しい検討案名：',QLineEdit.Normal,old)
+            if not ok: return
+            if did==active_id and draft_name.text()!=old and draft_name.text()!=name.strip():
+                if QMessageBox.question(dlg,'名称変更確認','編集中の検討案名も新しい名称に変更しますか？',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes: return
+            rename_draft(conn,did,name)
+            if did==active_id:
+                draft_name.setText(name.strip())
+                if baseline is not None: baseline=(*baseline[:-1],name.strip())
+            refresh_drafts(did)
+        except (ValueError,sqlite3.Error) as e: QMessageBox.warning(dlg,'名称変更不可',str(e))
+    def delete_selected():
+        nonlocal active_id,active_part,baseline
+        did=drafts.currentData()
+        if did is None: return
+        try:
+            label=drafts.currentText()
+            if QMessageBox.question(dlg,'検討案の削除確認',f'「{label}」を削除しますか？\n削除は取り消せません。正式な手配情報は変更されません。',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes: return
+            delete_draft(conn,did)
+            if did==active_id:
+                active_id=None; active_part=None; update.setEnabled(False)
+                history.setText('保存済み検討案を削除しました。画面上の検討内容は残っています。必要なら新規保存してください。')
+                baseline=(None,)  # retained working copy is unsaved
+            refresh_drafts(); draft_buttons()
+        except (ValueError,sqlite3.Error) as e: QMessageBox.warning(dlg,'削除不可',str(e))
+    rename.clicked.connect(rename_selected); remove.clicked.connect(delete_selected)
+    def persist(overwrite=False):
+        nonlocal active_id,active_part,baseline
+        try:
+            chosen=[r for r,c in zip(rows,checks) if c.isEnabled() and c.isChecked()]
+            if overwrite and active_id is None: return
+            if overwrite and QMessageBox.question(dlg,'上書き確認','読込中の検討案を上書きしますか？',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes: return
+            active_id=save_draft(conn,draft_name.text(),chosen,start.date().toPython(),duration.value() or None,active_id if overwrite else None)
+            active_part=combo.currentText(); update.setEnabled(True); refresh_drafts(active_id); baseline=fingerprint(); history.setText('検討案を保存しました（正式手配ではありません）。')
+        except (ValueError,sqlite3.Error) as e: QMessageBox.warning(dlg,'保存不可',str(e))
+    def restore():
+        nonlocal active_id,active_part,restoring,baseline,all_rows,blocked
+        did=drafts.currentData()
+        if did is None or not confirm_discard(): return
+        try:
+            name,part,chosen,day,n,changed,quantity_changed,old=load_draft(conn,did)
+            fresh=search_requirements(conn)
+            if not any(r[5]==part for r in fresh): raise ValueError('保存した品番が現在の要求に存在しません。')
+            restoring=True
+            all_rows=fresh
+            blocked=unavailable_requirements(conn)
+            search.blockSignals(True); search.clear(); search.blockSignals(False); filter_parts()
+            idx=combo.findText(part)
+            if idx<0: raise ValueError('保存した品番が現在の要求に存在しません。')
+            combo.setCurrentIndex(idx)
+            ids={r[0] for r in chosen}
+            excluded=[r for r,c in zip(rows,checks) if r[0] in ids and not c.isEnabled()]
+            for r,c in zip(rows,checks): c.setChecked(c.isEnabled() and r[0] in ids)
+            if excluded: n=None; quantity_changed=True; changed=True
+            start.setDate(QDate(day.year,day.month,day.day)); duration.setValue(n or 0); draft_name.setText(name)
+            active_id=did; active_part=part; update.setEnabled(True); baseline=fingerprint()
+            history.setText('保存時判定：'+old['state']+' ／ 最新情報で再判定済み。'+(' 要求情報に変更あり。' if changed else '')+(' 対象・数量変更のため必要日数を再入力してください。' if quantity_changed else '')+(' 正式登録済み・手配進行済みの対象は選択から除外しました。' if excluded else ''))
+        except (ValueError,sqlite3.Error) as e: QMessageBox.warning(dlg,'読込不可',str(e))
+        finally: restoring=False; calculate()
+    def register_selected():
+        nonlocal all_rows,blocked,baseline,active_id,active_part
+        try:
+            chosen=[r for r,c in zip(rows,checks) if c.isEnabled() and c.isChecked()]
+            day=start.date().toPython(); n=duration.value(); name=draft_name.text()
+            preview=preview_registration(conn,chosen,day,n,name)
+            details='\n'.join(f'{r[1]} / {r[2]}：{r[3]}個（期限 {r[4]}）' for r in preview['demands'])
+            warning='\n同一品番のMES製作指示：'+', '.join(r[1] for r in preview['mes']) if preview['mes'] else ''
+            msg=(f"品番：{preview['part_no']} / {preview['quantity']}個\n着手：{preview['planned_start']} / 納品期限：{preview['planned_due']}\n"
+                 f"必要稼働日数：{n}日\n\n{details}{warning}\n\n個別手配・設備能力・既存製作指示との重複を確認してください。"
+                 "\n要求元は維持し、正式なまとめ手配計画を登録します。実発注・製作指示・引当は行いません。"
+                 "\n現版では登録取消はできません。登録しますか？")
+            if QMessageBox.question(dlg,'まとめ手配正式登録確認',msg,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes: return
+            number=register_bulk_order(conn,chosen,day,n,name,preview)
+            QMessageBox.information(dlg,'正式登録完了',f'{number} を登録しました。まとめ手配登録一覧で確認できます。')
+            all_rows=search_requirements(conn)
+            blocked=unavailable_requirements(conn)
+            load()
+            active_id=None; active_part=None; update.setEnabled(False)
+            draft_name.clear(); baseline=fingerprint()
+            history.setText(f'正式登録済み：{number}（検討案とは独立）。登録済み部品は選択できません。')
+        except (ValueError,sqlite3.Error) as e: QMessageBox.warning(dlg,'登録不可',str(e))
+    register.clicked.connect(register_selected)
+    new.clicked.connect(lambda: persist(False)); update.clicked.connect(lambda: persist(True)); read.clicked.connect(restore)
+    combo.currentIndexChanged.connect(load); search.textChanged.connect(filter_parts); save.clicked.connect(save_setting); start.dateChanged.connect(calculate); duration.valueChanged.connect(calculate)
+    select.clicked.connect(lambda: [c.setChecked(True) for c in checks if c.isEnabled()]); clear.clicked.connect(lambda: [c.setChecked(False) for c in checks]); filter_parts(); refresh_drafts(); draft_buttons(); baseline=fingerprint(); dlg.exec()
+
+
+def show_registered_orders(parent,conn):
+    dlg=QDialog(parent); dlg.setWindowTitle('まとめ手配登録一覧'); dlg.resize(1100,650)
+    root=QVBoxLayout(dlg)
+    note=QLabel('正式登録済みの供給計画です。要求元は参考関連付けであり、完成部品の引当ではありません。工程別計画・実発注・取消は未対応です。'); note.setWordWrap(True); root.addWidget(note)
+    table=QTableWidget(0,8); table.setHorizontalHeaderLabels(['まとめ製番','品番','手配数量','計画着手','納品期限','必要日数','検討案名（参考）','登録日時']); root.addWidget(table,1)
+    detail=QTableWidget(0,5); detail.setHorizontalHeaderLabels(['要求元製番','組立工程','登録時数量','登録時納品期限','現在情報']); root.addWidget(QLabel('要求元（引当ではありません）')); root.addWidget(detail,1)
+    route=QTableWidget(0,5); route.setHorizontalHeaderLabels(['工程順','区分','加工内容','発注先','標準LT（参考）']); root.addWidget(QLabel('登録時の工程マスタ（参考・工程別計画未設定）')); root.addWidget(route,1)
+    for t in (table,detail,route):
+        t.setEditTriggers(QAbstractItemView.NoEditTriggers); t.setSelectionBehavior(QAbstractItemView.SelectRows); t.setSelectionMode(QAbstractItemView.SingleSelection); t.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+    orders=list_bulk_orders(conn)
+    def fill(t,rows):
+        t.setRowCount(len(rows))
+        for i,r in enumerate(rows):
+            for j,v in enumerate(r): t.setItem(i,j,QTableWidgetItem(str(v)))
+        t.resizeColumnsToContents()
+    def selected(*_):
+        i=table.currentRow()
+        if not 0<=i<len(orders): detail.setRowCount(0); route.setRowCount(0); return
+        demands,master=order_details(conn,orders[i][0]); cal=WorkingCalendar.load(conn)
+        fill(detail,[(r[0],r[1],r[2],r[3], '変更なし' if (r[2],orders[i][2],r[0],r[1],r[3])==(r[4],r[5],r[6],r[7],str(requirement_delivery_deadline(r[8],cal))) else '要求変更あり') for r in demands])
+        fill(route,[r[:5] for r in master[2]])
+    fill(table,[r[1:] for r in orders]); table.currentCellChanged.connect(selected)
+    if orders: table.selectRow(0); selected()
+    close=QPushButton('閉じる'); close.clicked.connect(dlg.accept); root.addWidget(close); dlg.exec()
