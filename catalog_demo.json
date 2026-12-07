@@ -1,0 +1,38 @@
+{
+  "models": {
+    "MODEL-A": {
+      "name": "MODEL-A 多用途組立装置（ダミー）",
+      "version": "1.0",
+      "base_kits": ["FRAME", "CONTROL"],
+      "optional_kits": ["SPINDLE", "COOLING"]
+    }
+  },
+  "kits": {
+    "FRAME": {
+      "name": "基本フレーム（共通）", "version": "1.0",
+      "parts": [
+        {"part_no": "P-100", "part_name": "軸受ハウジング", "quantity": 2, "drawing_no": "DWG-DEMO-100", "material": "A6061"},
+        {"part_no": "P-200", "part_name": "取付プレート", "quantity": 4, "drawing_no": "DWG-DEMO-200", "material": "A5052"}
+      ]
+    },
+    "CONTROL": {
+      "name": "標準制御盤（共通）", "version": "1.0",
+      "parts": [
+        {"part_no": "P-300", "part_name": "組立ユニット", "quantity": 1, "drawing_no": "DWG-DEMO-300", "material": "SUS304"}
+      ]
+    },
+    "SPINDLE": {
+      "name": "高出力主軸（オプション）", "version": "1.0",
+      "parts": [
+        {"part_no": "P-100", "part_name": "軸受ハウジング", "quantity": 2, "drawing_no": "DWG-DEMO-100", "material": "A6061"},
+        {"part_no": "P-400", "part_name": "高出力主軸", "quantity": 1, "drawing_no": "DWG-DEMO-400", "material": "SCM440"}
+      ]
+    },
+    "COOLING": {
+      "name": "冷却強化（オプション）", "version": "1.0",
+      "parts": [
+        {"part_no": "P-500", "part_name": "冷却ポンプ", "quantity": 1, "drawing_no": "DWG-DEMO-500", "material": "ASSY"}
+      ]
+    }
+  }
+}

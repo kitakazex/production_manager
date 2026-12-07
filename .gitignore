@@ -28,3 +28,28 @@ desktop.ini
 # IDE
 .vscode/
 .idea/
+
+
+# Development archives
+*.zip
+*.7z
+
+# Local database files
+*.db
+*.db-*
+*.db.bak
+
+# Legacy demo data
+/production_manager_demo_data_step15/
+
+# Temporary files
+*.tmp
+*.bak
+*.old
+
+# Unclassified CSV files
+/93E7AAB7E78B83E3B982%BF_P-500.csv
+/93E7AAB7E78B83E3B982E48DB6E58195%AA.csv
+
+# Downloaded government holiday data
+/syukujitsu.csv

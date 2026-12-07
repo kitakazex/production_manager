@@ -19,10 +19,39 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 import pandas as pd
-from manufacturing_flow import create_tables
+from work_order_handoffs import (create_work_order_handoff_tables, register_handoff,
+    handoff_total, received_total, operation_display_state, list_handoffs, next_operation,
+    update_handoff, delete_handoff, WorkOrderHandoffError)
+from work_order_quantities import (create_work_order_quantity_tables, list_quantity_records,
+    quantity_totals, register_quantity_record, available_input_quantity,
+    list_quantity_inconsistencies, update_quantity_record, delete_quantity_record, WorkOrderQuantityError)
+from work_orders import create_work_order_tables, register_work_order, list_work_orders, WorkOrderError
+from mes_route_planning import (ensure_plan_columns, list_matching_masters,
+                                preview_route, expand_route, MesRoutePlanningError)
+from work_order_deliveries import (create_work_order_delivery_tables, register_delivery,
+    delivery_summary, list_deliveries, update_delivery, delete_delivery, WorkOrderDeliveryError)
+from work_order_operations import (create_work_order_operation_tables, list_order_operations,
+    register_order_operation, order_operation_can_start, update_order_operation_state, WorkOrderOperationError)
+from manufacturing_flow import (create_tables, add_step, assign_owner, can_start, set_step_state,
+                                list_steps, next_milestone, record_milestone, FlowError, STATES, OWNERS)
+from assembly_master_store import ensure_assembly_master_tables, format_assembly_master_id
+from assembly_master_ui import AssemblyMastersWidget
+from working_calendar_store import ensure_calendar_tables
+from working_calendar_ui import WorkingCalendarWidget
+from bulk_procurement_candidates import ensure_candidate_settings
+from bulk_procurement_ui import show_candidates, show_registered_orders
+from bulk_procurement_orders import ensure_bulk_orders, supply_list_rows, list_bulk_orders, order_details
+from working_calendar import WorkingCalendar
+from assembly_plan_expansion import (ensure_assembly_plan_links, preview_assembly_plan, expand_assembly_plan, resolve_customer_due_date, AssemblyExpansionError, preview_bulk_assembly, apply_bulk_assembly)
+from procurement_requirements import (search_requirements, load_requirement_schedules,
+    summarize_requirement_schedule, operation_working_days, requirement_delivery_deadline, load_standard_lead_times)
+from procurement_expansion import preview_expansion, apply_expansion, ExpansionError
+from procurement_schedule import response_delay, apply_production_procurement, preview_production_procurement, prepare_procurement_schedule, apply_procurement_schedule, ensure_procurement_plan_column, ProcurementScheduleError
+from assembly_schedule import preview_assembly_schedule, schedule_context, apply_assembly_schedule, SETTINGS
 from PySide6.QtCore import QDate, Qt, Signal, QSettings
-from PySide6.QtGui import QAction, QColor
+from PySide6.QtGui import QAction, QColor, QPalette
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QComboBox,
     QCheckBox,
@@ -56,6 +85,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+# アプリ表示用の開発版識別子。公開リリース番号は正式公開時に決定する。
+# Phase/Step は開発履歴としてCHANGELOG.mdに記載し、画面には表示しない。
+APP_NAME = "production_manager"
+APP_VERSION = "0.1.0-dev"
+
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "data"
 DB_PATH = DATA_DIR / "production.db"
@@ -88,7 +122,10 @@ PROCUREMENT_HEADER_ALIASES = {
     "procurement_type": ["手配区分", "区分", "手配種別", "type", "procurementtype"],
     "processing_details": ["加工内容", "工程内容", "処理内容", "加工", "processingdetails", "operation"],
     "vendor": ["発注先", "仕入先", "加工先", "ws", "vendor", "supplier"],
-    "due_date": ["納期", "回答納期", "工程納期", "duedate", "due_date", "delivery"],
+    "due_date": ["納期", "工程納期", "計画納期", "duedate", "due_date", "delivery"],
+    "requested_due_date": ["指示納期", "要求納期", "requested_due_date"],
+    "response_due_date": ["回答納期", "response_due_date"],
+    "planned_start_date": ["着手予定日", "planned_start_date"],
     "issue_date": ["出庫予定日", "払出予定日", "issuedate", "issue_date"],
     "actual_received_date": ["実績入荷日", "入荷日", "受入日", "receiveddate", "actualreceiveddate"],
     "status": ["状態", "ステータス", "status", "progress"],
@@ -118,16 +155,26 @@ ORDER_HEADER_ALIASES = {
     "delivery_user": ["納入先ユーザー", "納入先", "ユーザー", "客先", "顧客名", "エンドユーザー", "deliveryuser", "customer", "enduser"],
     "due_date": ["顧客納期", "納期", "客先納期", "customerduedate", "due_date"],
     "assembly_process": ["組立工程", "工程", "組立ライン", "assemblyprocess", "process"],
-    "parts_completion_date": ["部品完成日", "部品終結日", "部品揃い日", "partscompletiondate"],
+    "parts_completion_date": ["部品集結日", "部品集結", "部品完成日", "部品終結日", "部品揃い日", "partscompletiondate"],
     "parts_issue_start_date": ["部品出庫開始日", "出庫開始日", "払出開始日", "partsissuestartdate"],
     "parts_issue_end_date": ["部品出庫完了日", "出庫完了日", "払出完了日", "partsissueenddate"],
     "assembly_start_date": ["組立開始日", "組立着手日", "assemblystartdate"],
+    "assembly_finish_date": ["組立完了予定日", "工程完了予定日", "assembly_finish_date"],
     "witness_date": ["立会日", "立会予定日", "検収立会日", "witnessdate"],
     "shipping_date": ["出荷予定日", "出荷日", "shippingdate", "shipdate"],
     "priority": ["優先度", "優先順位", "priority"],
     "state": ["状態", "進捗状態", "ステータス", "state", "status"],
     "notes": ["備考", "注記", "メモ", "notes", "remark", "remarks"],
 }
+
+
+def _mes_status_qcolor(name: str) -> QColor:
+    """一覧・ツリーの警告文字色だけをテーマに応じて調整する。"""
+    if name == "red":
+        app = QApplication.instance()
+        dark = bool(app and app.palette().color(QPalette.Window).lightness() < 128)
+        return QColor("#F18A63" if dark else "#B84327")
+    return QColor(name)
 
 
 def normalize_header(value: Any) -> str:
@@ -166,8 +213,8 @@ def parse_date(value: Any) -> str | None:
 
 
 EXCEL_DATE_COLUMNS = {
-    "顧客納期", "部品完成日", "部品出庫開始日", "部品出庫完了日",
-    "組立開始日", "立会日", "出荷予定日", "納期", "出庫予定日", "実績入荷日",
+    "顧客納期", "部品集結日", "部品出庫開始日", "部品出庫完了日",
+    "組立開始日", "組立完了予定日", "立会日", "出荷予定日", "納期", "着手予定日", "指示納期", "回答納期", "出庫予定日", "実績入荷日",
 }
 
 
@@ -209,10 +256,11 @@ def _prepare_excel_frames(db: "Database") -> dict[str, pd.DataFrame]:
             po.delivery_user AS 納入先ユーザー,
             po.due_date AS 顧客納期,
             po.assembly_process AS 組立工程,
-            po.parts_completion_date AS 部品完成日,
+            po.parts_completion_date AS 部品集結日,
             po.parts_issue_start_date AS 部品出庫開始日,
             po.parts_issue_end_date AS 部品出庫完了日,
             po.assembly_start_date AS 組立開始日,
+            po.assembly_finish_date AS 組立完了予定日,
             po.witness_date AS 立会日,
             po.shipping_date AS 出荷予定日,
             po.priority AS 優先度,
@@ -263,11 +311,14 @@ def _prepare_excel_frames(db: "Database") -> dict[str, pd.DataFrame]:
             pr.procurement_type AS 手配区分,
             pr.processing_details AS 加工内容,
             pr.vendor AS 発注先,
+            pr.planned_start_date AS 着手予定日,
             pr.due_date AS 納期,
+            pr.requested_due_date AS 指示納期,
+            pr.response_due_date AS 回答納期,
             pr.issue_date AS 出庫予定日,
             pr.actual_received_date AS 実績入荷日,
             pr.status AS ステータス,
-            po.parts_completion_date AS 部品完成日,
+            po.parts_completion_date AS 部品集結日,
             po.parts_issue_start_date AS 部品出庫開始日,
             po.parts_issue_end_date AS 部品出庫完了日,
             pr.notes AS 備考
@@ -285,7 +336,7 @@ def _prepare_excel_frames(db: "Database") -> dict[str, pd.DataFrame]:
             status = str(row.get("ステータス") or "")
             due = pd.to_datetime(row.get("納期"), errors="coerce")
             targets = [
-                pd.to_datetime(row.get("部品完成日"), errors="coerce"),
+                pd.to_datetime(row.get("部品集結日"), errors="coerce"),
                 pd.to_datetime(row.get("部品出庫開始日"), errors="coerce"),
             ]
             targets = [v for v in targets if not pd.isna(v)]
@@ -586,8 +637,30 @@ class Database:
         self.conn.commit()
         self.migrate_phase1_schema()
         self.ensure_order_delivery_user_column()
+        self.ensure_assembly_finish_column()
+        ensure_procurement_plan_column(self.conn)
+        from procurement_schedule import ensure_procurement_instruction_columns
+        ensure_procurement_instruction_columns(self.conn)
+        ensure_assembly_master_tables(self.conn)  # 機種別組立工程マスタ（既存工程と独立）
+        ensure_calendar_tables(self.conn)
+        ensure_candidate_settings(self.conn)
+        ensure_bulk_orders(self.conn)
+        ensure_assembly_plan_links(self.conn)
         # 工程実績・納品後の管理は手配ステータスと独立した追加表に保存する。
         create_tables(self.conn)
+        # 製番から独立したMES製作指示（既存の部品・手配・加工実績は変更しない）。
+        create_work_order_tables(self.conn)
+        create_work_order_operation_tables(self.conn)
+        ensure_plan_columns(self.conn)
+        create_work_order_quantity_tables(self.conn)
+        create_work_order_handoff_tables(self.conn)
+        create_work_order_delivery_tables(self.conn)
+
+    def ensure_assembly_finish_column(self) -> None:
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(production_orders)")}
+        if "assembly_finish_date" not in columns:
+            self.conn.execute("ALTER TABLE production_orders ADD COLUMN assembly_finish_date TEXT")
+            self.conn.commit()
 
     def ensure_order_delivery_user_column(self) -> None:
         """既存DBへ納入先ユーザー列を安全に追加する。"""
@@ -719,6 +792,7 @@ class Database:
                 parts_issue_start_date TEXT,
                 parts_issue_end_date TEXT,
                 assembly_start_date TEXT,
+                assembly_finish_date TEXT,
                 witness_date TEXT,
                 shipping_date TEXT,
                 priority INTEGER NOT NULL DEFAULT 3,
@@ -1064,7 +1138,7 @@ class Database:
         fields = [
             "series", "production_no", "delivery_user", "due_date", "assembly_process",
             "parts_completion_date", "parts_issue_start_date", "parts_issue_end_date",
-            "assembly_start_date", "witness_date", "shipping_date",
+            "assembly_start_date", "assembly_finish_date", "witness_date", "shipping_date",
             "priority", "state", "notes"
         ]
         if order_id is None:
@@ -1131,6 +1205,12 @@ class Database:
                     errors.append(f"{i}行目: {field} の日付を解釈できないため未設定にしました")
                 values[field] = parsed
 
+            finish_supplied = "assembly_finish_date" in row
+            finish_raw = row.get("assembly_finish_date")
+            finish_value = parse_date(finish_raw)
+            if finish_raw not in (None, "") and finish_value is None:
+                errors.append(f"{i}行目: 組立完了予定日が不正のため既存値を維持しました")
+                finish_supplied = False
             exists = self.conn.execute(
                 "SELECT 1 FROM production_orders WHERE production_no=? AND assembly_process=?",
                 (production_no, values["assembly_process"] or "No.1"),
@@ -1168,6 +1248,9 @@ class Database:
                     values["notes"], now, now,
                 ),
             )
+            if finish_supplied:
+                self.conn.execute("UPDATE production_orders SET assembly_finish_date=? WHERE production_no=? AND assembly_process=?",
+                                  (finish_value, production_no, values["assembly_process"]))
             if exists:
                 updated += 1
             else:
@@ -1411,6 +1494,9 @@ class Database:
             "vendor", "due_date", "issue_date", "actual_received_date",
             "status", "notes"
         ]
+        if "planned_start_date" in data:
+            fields.append("planned_start_date")
+        fields.extend(f for f in ("requested_due_date", "response_due_date") if f in data)
         values = [data.get(f) for f in fields]
         if procurement_id is None:
             self.conn.execute(
@@ -1507,15 +1593,27 @@ class Database:
             if not part:
                 errors.append(f"{i}行目: {prod} × {assembly} × {part_no} が部品表にありません")
                 continue
-            status = str(row.get("status") or "未手配").strip()
-            valid_statuses=self.master_values("status") or STATUSES
-            if status not in valid_statuses:
-                errors.append(f"{i}行目: 状態 '{status}' は未定義のため「未手配」を使用しました")
-                status = "未手配"
+            # Existing rows retain fields not mapped in this import (including actuals).
             exists = self.conn.execute(
-                "SELECT id FROM procurements WHERE part_id=? AND process_order=?",
+                "SELECT * FROM procurements WHERE part_id=? AND process_order=?",
                 (part["id"], process_order),
             ).fetchone()
+            original_fields = set(row)
+            if exists:
+                row = dict(row)
+                for field in ("procurement_type", "processing_details", "vendor", "due_date", "issue_date", "actual_received_date", "status", "notes"):
+                    if field not in row:
+                        row[field] = exists[field]
+            invalid = [field for field in ("requested_due_date", "response_due_date")
+                       if field in row and row[field] is not None and str(row[field]).strip() and parse_date(row[field]) is None]
+            if invalid:
+                errors.append(f"{i}行目: 指示納期または回答納期の日付が不正です")
+                continue
+            status = str(row.get("status") or "未手配").strip()
+            valid_statuses=self.master_values("status") or STATUSES
+            if status not in valid_statuses and (not exists or "status" in original_fields):
+                errors.append(f"{i}行目: 状態 '{status}' は未定義のため「未手配」を使用しました")
+                status = "未手配"
             values = (
                 str(row.get("procurement_type") or "加工").strip(),
                 str(row.get("processing_details") or "").strip(),
@@ -1530,6 +1628,11 @@ class Database:
                        due_date=?, issue_date=?, actual_received_date=?, status=?, notes=?, updated_at=?
                        WHERE id=?""", values + (exists["id"],)
                 )
+                if "planned_start_date" in row:
+                    self.conn.execute("UPDATE procurements SET planned_start_date=? WHERE id=?", (parse_date(row.get("planned_start_date")), exists["id"]))
+                for field in ("requested_due_date", "response_due_date"):
+                    if field in row:
+                        self.conn.execute(f"UPDATE procurements SET {field}=? WHERE id=?", (parse_date(row[field]), exists["id"]))
                 updated += 1
             else:
                 self.conn.execute(
@@ -1538,6 +1641,11 @@ class Database:
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (part["id"], process_order) + values[:-1] + (now, now),
                 )
+                if "planned_start_date" in row:
+                    self.conn.execute("UPDATE procurements SET planned_start_date=? WHERE part_id=? AND process_order=?", (parse_date(row.get("planned_start_date")), part["id"], process_order))
+                for field in ("requested_due_date", "response_due_date"):
+                    if field in row:
+                        self.conn.execute(f"UPDATE procurements SET {field}=? WHERE part_id=? AND process_order=?", (parse_date(row[field]), part["id"], process_order))
                 added += 1
         self.conn.execute(
             "INSERT INTO import_history(imported_at, source_file, row_count, notes) VALUES (?, ?, ?, ?)",
@@ -1656,25 +1764,73 @@ class Database:
         ).fetchall()
 
 
-class DateField(QDateEdit):
+def create_calendar_date_edit(initial: str | None = None) -> QDateEdit:
+    """Calendar input: keep a valid existing date, otherwise start at today."""
+    edit = QDateEdit()
+    edit.setCalendarPopup(True)
+    edit.setDisplayFormat("yyyy/MM/dd")
+    edit.setMinimumDate(QDate(2000, 1, 1))
+    edit.setMaximumDate(QDate(9999, 12, 31))
+    parsed = QDate.fromString(initial or "", "yyyy-MM-dd")
+    edit.setDate(parsed if parsed.isValid() else QDate.currentDate())
+    return edit
+
+
+class DateField(QWidget):
+    """Optional date; unset is explicit rather than a sentinel calendar date."""
     def __init__(self):
         super().__init__()
-        self.setCalendarPopup(True)
-        self.setDisplayFormat("yyyy/MM/dd")
-        self.setDate(QDate.currentDate())
-        self.setSpecialValueText("未設定")
-        self.setMinimumDate(QDate(2000, 1, 1))
+        self.editor = create_calendar_date_edit()
+        self.unset = QCheckBox("未設定")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.editor, 1)
+        layout.addWidget(self.unset)
+        self.editor.dateChanged.connect(self._date_selected)
+        self.editor.calendarWidget().clicked.connect(self._date_selected)
+        self.editor.calendarWidget().activated.connect(self._date_selected)
+        self.unset.toggled.connect(self._unset_changed)
+
+    def _date_selected(self, _date):
+        self.unset.setChecked(False)
+
+    def _unset_changed(self, checked):
+        if checked:
+            old = self.editor.blockSignals(True)
+            try:
+                self.editor.setDate(QDate.currentDate())
+            finally:
+                self.editor.blockSignals(old)
 
     def set_iso(self, value: str | None) -> None:
-        if value:
-            self.setDate(QDate.fromString(value, "yyyy-MM-dd"))
+        parsed = QDate.fromString(value or "", "yyyy-MM-dd")
+        if parsed.isValid():
+            self.editor.setDate(parsed)
+            self.unset.setChecked(False)
         else:
-            self.setDate(self.minimumDate())
+            self.unset.setChecked(True)
+            self._unset_changed(True)
 
     def iso(self) -> str | None:
-        if self.date() == self.minimumDate():
+        if self.unset.isChecked():
             return None
-        return self.date().toString("yyyy-MM-dd")
+        return self.editor.date().toString("yyyy-MM-dd")
+
+
+def choose_assembly_finish_date(parent, production_no, existing_due):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("最終組立完了予定日")
+    form = QFormLayout(dialog)
+    form.addRow(QLabel(f"製番 {production_no} の最終組立完了予定日を指定してください。"))
+    editor = create_calendar_date_edit(existing_due)
+    form.addRow("最終組立完了予定日", editor)
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    form.addRow(buttons)
+    if not dialog.exec():
+        return None
+    return editor.date().toString("yyyy-MM-dd")
 
 
 class OrderDialog(QDialog):
@@ -1693,6 +1849,8 @@ class OrderDialog(QDialog):
         self.parts_issue_start_date = DateField()
         self.parts_issue_end_date = DateField()
         self.assembly_start_date = DateField()
+        self.assembly_finish_date = DateField()
+        self.assembly_finish_date.set_iso(None)
         self.witness_date = DateField()
         self.shipping_date = DateField()
         self.priority = QSpinBox()
@@ -1706,12 +1864,13 @@ class OrderDialog(QDialog):
             ("製品シリーズ", self.series),
             ("製番", self.production_no),
             ("納入先ユーザー", self.delivery_user),
-            ("納期", self.due_date),
+            ("顧客納期", self.due_date),
             ("組立工程", self.assembly_process),
-            ("部品終結日", self.parts_completion_date),
+            ("部品集結日", self.parts_completion_date),
             ("部品出庫開始日", self.parts_issue_start_date),
             ("部品出庫完了日", self.parts_issue_end_date),
             ("組立開始日", self.assembly_start_date),
+            ("組立完了予定日", self.assembly_finish_date),
             ("立会日", self.witness_date),
             ("出荷予定日", self.shipping_date),
             ("優先度（1=最優先）", self.priority),
@@ -1736,6 +1895,7 @@ class OrderDialog(QDialog):
             self.parts_issue_start_date.set_iso(row["parts_issue_start_date"])
             self.parts_issue_end_date.set_iso(row["parts_issue_end_date"])
             self.assembly_start_date.set_iso(row["assembly_start_date"])
+            self.assembly_finish_date.set_iso(row["assembly_finish_date"])
             self.witness_date.set_iso(row["witness_date"])
             self.shipping_date.set_iso(row["shipping_date"])
             self.priority.setValue(row["priority"])
@@ -1759,6 +1919,7 @@ class OrderDialog(QDialog):
             "parts_issue_start_date": self.parts_issue_start_date.iso(),
             "parts_issue_end_date": self.parts_issue_end_date.iso(),
             "assembly_start_date": self.assembly_start_date.iso(),
+            "assembly_finish_date": self.assembly_finish_date.iso(),
             "witness_date": self.witness_date.iso(),
             "shipping_date": self.shipping_date.iso(),
             "priority": self.priority.value(),
@@ -2027,7 +2188,7 @@ class DashboardWidget(QWidget):
         self.state_filter.addItems(["すべて", "正常", "要注意", "遅延"])
         self.search = QLineEdit()
         self.search.setPlaceholderText("製番・工程・品番・加工内容・発注先を検索")
-        refresh_btn = QPushButton("更新")
+        refresh_btn = _mes_action_button(QPushButton("更新"))
         filter_row.addWidget(QLabel("機種"))
         filter_row.addWidget(self.series_filter)
         filter_row.addWidget(QLabel("判定"))
@@ -2324,7 +2485,7 @@ class DashboardWidget(QWidget):
             for c, value in enumerate(vals):
                 item = QTableWidgetItem(str(value))
                 if c in (1, 2, 3) and int(value) > 0:
-                    item.setForeground(QColor("red" if c == 3 else "darkorange"))
+                    item.setForeground(_mes_status_qcolor("red" if c == 3 else "darkorange"))
                 if c == 0:
                     item.setData(Qt.UserRole, detail)
                 self.bottleneck_table.setItem(i, c, item)
@@ -2341,7 +2502,7 @@ class DashboardWidget(QWidget):
                 self.order_table.setItem(i, c, QTableWidgetItem(str(value)))
             self.order_table.setCellWidget(i, 8, self.make_progress_bar(info["progress_value"]))
             state_item = QTableWidgetItem(info["assessment"])
-            state_item.setForeground(QColor(info["assessment_color"]))
+            state_item.setForeground(_mes_status_qcolor(info["assessment_color"]))
             self.order_table.setItem(i, 9, state_item)
             self.order_table.setItem(i, 10, QTableWidgetItem(info["main_cause"]))
         self.order_table.setSortingEnabled(True)
@@ -2370,7 +2531,7 @@ class DashboardWidget(QWidget):
             for c, value in enumerate(vals):
                 item = QTableWidgetItem(str(value))
                 if c in (0, 8):
-                    item.setForeground(QColor("red" if priority == 1 else "darkorange"))
+                    item.setForeground(_mes_status_qcolor("red" if priority == 1 else "darkorange"))
                 if c == 0:
                     item.setData(Qt.UserRole, int(row["procurement_id"]))
                 self.action_table.setItem(i, c, item)
@@ -2451,7 +2612,7 @@ class BottleneckDetailsDialog(QDialog):
                 if column == 0:
                     item.setData(Qt.UserRole, int(row["procurement_id"]))
                 if column == 2:
-                    item.setForeground(QColor("red" if judgement in ("納期超過", "目標超過") else "darkorange"))
+                    item.setForeground(_mes_status_qcolor("red" if judgement in ("納期超過", "目標超過") else "darkorange"))
                 self.table.setItem(index, column, item)
         self.table.setSortingEnabled(True)
         self.count_label.setText(f"要対応工程 {len(rows)}件（工程単位で集計）")
@@ -2479,7 +2640,7 @@ class DataManagementDialog(QDialog):
             "一括クリアは復帰できません。復帰時は同じ対象範囲の現在データをアーカイブ時点の内容で置換します。"
         )
         info.setWordWrap(True)
-        info.setStyleSheet("padding:8px; background:#fff4ce; border:1px solid #d6b656;")
+        info.setStyleSheet("padding:8px; background:#fff4ce; color:#4b3710; border:1px solid #d6b656;")
         root.addWidget(info)
 
         top = QHBoxLayout()
@@ -2502,7 +2663,7 @@ class DataManagementDialog(QDialog):
         restore_btn = QPushButton("選択アーカイブを復帰")
         refresh_btn = QPushButton("履歴更新")
         archive_btn.setStyleSheet("font-weight:bold;")
-        clear_btn.setStyleSheet("color:#b00020;")
+        clear_btn.setStyleSheet("color:#bd7954;")
         actions.addWidget(archive_btn)
         actions.addWidget(clear_btn)
         actions.addStretch()
@@ -2639,10 +2800,20 @@ class OrdersWidget(QWidget):
         import_btn = QPushButton("CSV / Excel取り込み")
         bulk_btn = QPushButton("一括アーカイブ／クリア")
         refresh_btn = QPushButton("更新")
+        expand_btn = QPushButton("組立工程マスタから展開")
+        schedule_btn = QPushButton("組立日程の試算")
+        for button, kind in ((add_btn, "primary"), (edit_btn, "normal"),
+                             (expand_btn, "primary"), (schedule_btn, "normal"),
+                             (delete_btn, "danger"), (import_btn, "primary"),
+                             (bulk_btn, "danger"), (refresh_btn, "normal")):
+            _mes_action_button(button, kind)
+        root.addWidget(_mes_action_heading("生産計画の操作"))
         controls.addWidget(add_btn)
         controls.addWidget(edit_btn)
         controls.addWidget(delete_btn)
         controls.addWidget(import_btn)
+        controls.addWidget(expand_btn)
+        controls.addWidget(schedule_btn)
         controls.addWidget(bulk_btn)
         controls.addStretch()
         controls.addWidget(refresh_btn)
@@ -2651,13 +2822,13 @@ class OrdersWidget(QWidget):
         filter_box = QGroupBox("検索・絞り込み")
         filter_layout = QHBoxLayout(filter_box)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("機種・製番・納入先ユーザー・組立工程などを検索")
+        self.search.setPlaceholderText("機種・製番・納入先ユーザー・組立工程名などを検索")
         self.match_mode = QComboBox()
         self.match_mode.addItems(["部分一致", "完全一致"])
         self.state_filter = QComboBox()
         self.state_filter.addItem("状態: すべて")
         self.state_filter.addItems(ORDER_STATES)
-        clear_filter_btn = QPushButton("解除")
+        clear_filter_btn = _mes_action_button(QPushButton("解除"))
         filter_layout.addWidget(QLabel("検索"))
         filter_layout.addWidget(self.search, 1)
         filter_layout.addWidget(self.match_mode)
@@ -2666,9 +2837,9 @@ class OrdersWidget(QWidget):
         root.addWidget(filter_box)
 
         self.table = QTableWidget()
-        self.table.setColumnCount(10)
+        self.table.setColumnCount(12)
         self.table.setHorizontalHeaderLabels(
-            ["ID", "機種", "製番", "納入先ユーザー", "納期", "組立工程", "部品終結", "出庫開始", "出庫完了", "状態"]
+            ["ID", "機種", "製番", "納入先ユーザー", "顧客納期", "組立工程名", "部品集結", "出庫開始", "出庫完了", "状態", "組立開始", "組立完了予定"]
         )
         self.table.setColumnHidden(0, True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -2680,6 +2851,8 @@ class OrdersWidget(QWidget):
         edit_btn.clicked.connect(self.edit_order)
         delete_btn.clicked.connect(self.delete_order)
         import_btn.clicked.connect(self.import_file)
+        expand_btn.clicked.connect(self.expand_from_assembly_master)
+        schedule_btn.clicked.connect(self.preview_assembly_dates)
         bulk_btn.clicked.connect(lambda: open_data_management(self, self.db, self.on_change, "orders"))
         refresh_btn.clicked.connect(self.refresh)
         self.search.textChanged.connect(self.apply_filters)
@@ -2713,13 +2886,28 @@ class OrdersWidget(QWidget):
 
     def refresh(self):
         rows = self.db.list_orders()
+        # 組立工程の正体はリンク先のマスタIDで判断する。旧No.x行は未対応付けなら従来表示を残す。
+        name_rows = self.db.conn.execute("""
+            SELECT l.production_order_id, m.process_name
+            FROM assembly_plan_master_links l
+            JOIN assembly_process_masters m ON m.id = l.master_id
+        """).fetchall()
+        linked_names = {int(r[0]): str(r[1]) for r in name_rows}
+        # 旧リンクが無いID-xxx形式も、機種とマスタIDが一致すれば名称を表示する。
+        master_names = {
+            (str(m["series"]), format_assembly_master_id(m["id"])): str(m["process_name"])
+            for m in self.db.conn.execute("SELECT id, series, process_name FROM assembly_process_masters")
+        }
         self.table.setRowCount(len(rows))
         for i, r in enumerate(rows):
+            process_name = (linked_names.get(int(r["id"]))
+                            or master_names.get((str(r["series"]), str(r["assembly_process"])))
+                            or r["assembly_process"] or "")
             vals = [
                 r["id"], r["series"], r["production_no"], r["delivery_user"] or "", r["due_date"] or "",
-                r["assembly_process"] or "", r["parts_completion_date"] or "",
+                process_name, r["parts_completion_date"] or "",
                 r["parts_issue_start_date"] or "", r["parts_issue_end_date"] or "",
-                r["state"]
+                r["state"], r["assembly_start_date"] or "", r["assembly_finish_date"] or ""
             ]
             for c, v in enumerate(vals):
                 self.table.setItem(i, c, QTableWidgetItem(str(v)))
@@ -2752,6 +2940,292 @@ class OrdersWidget(QWidget):
             self.refresh()
             self.on_change()
 
+    def preview_assembly_dates(self):
+        order_id = self.selected_id()
+        if order_id is None:
+            QMessageBox.information(self, "組立日程の試算", "対象製番の生産計画を1行選択してください。")
+            return
+        try:
+            production_no, existing_due = preview_assembly_schedule(self.db.conn, order_id)
+            _, _, masters = schedule_context(self.db.conn, order_id)
+            final_due = choose_assembly_finish_date(self, production_no, existing_due)
+            if final_due is None:
+                return
+            config = QDialog(self)
+            config.setWindowTitle("工程別日程設定")
+            config.resize(900, 350)
+            form = QVBoxLayout(config)
+            form.addWidget(QLabel("稼働日（自社標準カレンダー）。日数は数字を直接入力、または上下ボタンで1日ずつ変更できます。\n未設定は日数を指定してください。登録済み値の変更は今回だけに適用します。"))
+            inputs = QTableWidget(len(masters), 5)
+            inputs.setHorizontalHeaderLabels(["工程名", "組立LT", "集結→出庫", "出庫LT", "出庫→組立"])
+            editors = {}
+            for i,m in enumerate(masters):
+                for j,v in enumerate((m['process_name'], m['lead_time_days'])):
+                    item = QTableWidgetItem(str(v))
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    inputs.setItem(i,j,item)
+                editors[m['id']] = []
+                for j,k in enumerate(SETTINGS,2):
+                    spin = QSpinBox()
+                    spin.setRange(-1,3650)
+                    spin.setSpecialValueText("未設定")
+                    spin.setReadOnly(False)
+                    spin.setButtonSymbols(QSpinBox.UpDownArrows)
+                    spin.setSingleStep(1)
+                    spin.setMinimumHeight(34)
+                    spin.setValue(m[k] if m[k] is not None else -1)
+                    inputs.setCellWidget(i,j,spin)
+                    editors[m['id']].append(spin)
+            copy_bar = QHBoxLayout()
+            copy_bar.addWidget(QLabel("コピー元工程"))
+            source = QComboBox()
+            for m in masters:
+                source.addItem(f"{m['process_order']} / {m['process_name']}", m['id'])
+            copy_bar.addWidget(source, 1)
+            copy_button = QPushButton("全工程にコピー")
+            copy_button.setMinimumHeight(34)
+            def copy_settings():
+                source_editors = editors[source.currentData()]
+                for w in source_editors:
+                    w.interpretText()
+                values = [w.value() for w in source_editors]
+                if any(v < 0 for v in values):
+                    QMessageBox.warning(config, "日程設定", "コピー元の3項目をすべて設定してください。0日も指定できます。")
+                    return
+                for ws in editors.values():
+                    for w, v in zip(ws, values):
+                        w.setValue(v)
+            copy_button.clicked.connect(copy_settings)
+            copy_bar.addWidget(copy_button)
+            form.addLayout(copy_bar)
+            form.addWidget(QLabel("コピー対象は集結→出庫・出庫LT・出庫→組立の3項目です。コピー後も個別編集できます。"))
+            inputs.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            inputs.verticalHeader().setDefaultSectionSize(42)
+            form.addWidget(inputs)
+            save = QCheckBox("未登録の日程設定をマスタにも登録する（確定時のみ）")
+            save.setChecked(True)
+            form.addWidget(save)
+            buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            def validate():
+                if any(w.value()<0 for ws in editors.values() for w in ws):
+                    QMessageBox.warning(config,"日程設定","未設定の日数を入力してください。0日も指定できます。")
+                    return
+                config.accept()
+            buttons.accepted.connect(validate)
+            buttons.rejected.connect(config.reject)
+            form.addWidget(buttons)
+            if not config.exec():
+                return
+            settings = {mid: tuple(w.value() for w in ws) for mid,ws in editors.items()}
+            plan = preview_assembly_schedule(self.db.conn, order_id, final_due, settings)
+        except (AssemblyExpansionError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "組立日程の試算", str(exc))
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"組立日程の試算 / {production_no}")
+        dlg.resize(1150, 480)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel(f"稼働日・開始日と終了日を含む。出庫LT0日は同日扱い。\n指定最終工程納期：{final_due}（非稼働日は直前稼働日へ前倒し）\n顧客納期は保持。確定すると集結・出庫開始・出庫完了・組立開始・組立完了予定日を更新します。"))
+        table = QTableWidget(len(plan), 7)
+        table.setHorizontalHeaderLabels(["工程名", "LT", "組立完了予定日", "部品集結", "出庫開始", "出庫完了", "組立開始"])
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        for i,r in enumerate(plan):
+            for j,v in enumerate([r['name'], r['lt'], r['due'], *r['dates']]):
+                if j >= 2:
+                    previous = r['old_finish'] if j == 2 else r['old_dates'][j-3]
+                    old = previous or '未設定'
+                    item = QTableWidgetItem(f"{old} → {v}")
+                    if previous != v:
+                        item.setBackground(QColor("#dbeafe"))
+                        item.setForeground(QColor("#172554"))
+                else:
+                    item = QTableWidgetItem(str(v))
+                table.setItem(i,j,item)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        layout.addWidget(table)
+        layout.addWidget(QLabel("未登録マスタの登録：" + ("する" if save.isChecked() else "しない")))
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        apply_btn = buttons.addButton("生産計画へ反映", QDialogButtonBox.AcceptRole)
+        apply_btn.clicked.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        if not dlg.exec():
+            return
+        if QMessageBox.question(self,"反映確認", "表示された5種類の予定日を更新します。既存予定日も変更対象です。顧客納期は保持します。実行しますか？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            apply_assembly_schedule(self.db.conn, order_id, final_due, settings, plan, save.isChecked())
+        except (AssemblyExpansionError, sqlite3.Error) as exc:
+            QMessageBox.warning(self,"反映エラー",str(exc))
+            return
+        self.refresh()
+        self.on_change()
+        QMessageBox.information(self,"反映完了",f"{len(plan)}工程の予定日を反映しました。顧客納期は変更していません。")
+
+    def expand_from_assembly_master(self):
+        numbers = sorted({r['production_no'] for r in self.db.list_orders()})
+        if not numbers:
+            QMessageBox.information(self, "組立工程展開", "対象製番がありません。")
+            return
+        order_id = self.selected_id()
+        current_row = self.db.get_order(order_id) if order_id is not None else None
+        current = current_row['production_no'] if current_row is not None else None
+        choices = ["全製番（すべて）"]
+        if current in numbers:
+            choices.append(f"現在選択している製番（{current}）")
+        choice, ok = QInputDialog.getItem(self, "組立工程マスタから展開", "対象製番", choices, 0, False)
+        if not ok: return
+        targets = numbers if choice == choices[0] else [current]
+        assignments = {}
+        dlg = QDialog(self); dlg.setWindowTitle("組立工程マスタの一括展開"); dlg.resize(1050, 620)
+        layout = QVBoxLayout(dlg)
+        note = QLabel("通常：不足工程のみ追加。既存の組立工程・日程・部品表は維持します。未対応の既存工程は対応先を明示してください。")
+        note.setWordWrap(True); layout.addWidget(note)
+        force = QCheckBox("強制再展開（既存の組立予定日を初期化し、不足工程を追加）")
+        layout.addWidget(force)
+        controls = QHBoxLayout(); all_btn = QPushButton("展開可能な全件を選択"); clear = QPushButton("全選択解除"); mapping = QPushButton("選択製番の既存工程を対応付け")
+        for b in (all_btn,clear,mapping): controls.addWidget(b)
+        controls.addStretch(); layout.addLayout(controls)
+        table = QTableWidget(len(targets), 7); table.setHorizontalHeaderLabels(["適用","製番","機種","既存工程数","追加工程数","判定","理由"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers); table.setSelectionBehavior(QTableWidget.SelectRows); table.setSelectionMode(QTableWidget.SingleSelection)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive); table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table)
+        detail = QLabel(); detail.setWordWrap(True); layout.addWidget(detail)
+        plans = []; boxes = []
+        def populate(*_):
+            plans.clear(); boxes.clear(); table.clearContents()
+            for i,n in enumerate(targets):
+                try:
+                    p = preview_bulk_assembly(self.db.conn,n,force.isChecked(),assignments.get(n)); plans.append(p)
+                    eligible = not p['unknown'] and (bool(p['missing']) or p['mapped'] != p['links'] or force.isChecked())
+                    status = "要対応" if p['unknown'] else "強制再展開" if force.isChecked() else "展開可能" if eligible else "展開済み"
+                    reason = "未対応工程: "+", ".join(r['assembly_process'] for r in p['unknown']) if p['unknown'] else "組立予定日初期化・部品表維持" if force.isChecked() else "既存維持・不足分追加"
+                    vals = [n,p['rows'][0]['series'],len(p['rows']),len(p['missing']),status,reason]
+                except (AssemblyExpansionError,sqlite3.Error) as e:
+                    plans.append(None); eligible=False; vals=[n,"—","—","—","対象外",str(e)]
+                check=QCheckBox(); check.setEnabled(eligible); check.setChecked(eligible and not force.isChecked()); boxes.append(check); table.setCellWidget(i,0,check)
+                for j,v in enumerate(vals,1): table.setItem(i,j,QTableWidgetItem(str(v)))
+            note.setText("強制：組立内部予定日5項目を初期化します。顧客納期・部品表・手配・実績・工程IDは維持します。" if force.isChecked() else "通常：不足工程のみ追加。既存工程・日程・部品表を維持します。")
+            show_detail()
+        def show_detail(*_):
+            i=table.currentRow(); p=plans[i] if 0<=i<len(plans) else None
+            detail.setText("追加工程："+" / ".join(f"{format_assembly_master_id(m['id'])} {m['process_name']} (LT {m['lead_time_days']}日)" for m in p['missing']) if p else "")
+        def map_rows():
+            i=table.currentRow()
+            if i<0 or plans[i] is None: return
+            p=plans[i]; chosen=dict(assignments.get(p['number'],{})); used=set(p['mapped'].values())
+            for r in p['unknown']:
+                candidates=[m for m in p['masters'] if m['id'] not in used]
+                if not candidates:
+                    QMessageBox.warning(dlg,"対応付け","未対応工程に割り当てられるマスタがありません。既存行を個別確認してください。")
+                    return
+                labels=[f"{format_assembly_master_id(m['id'])} / {m['process_name']}" for m in candidates]
+                value,ok=QInputDialog.getItem(dlg,"既存工程の対応付け",f"{p['number']} / {r['assembly_process']} の対応先（部品表は維持）",labels,0,False)
+                if not ok: return
+                mid=candidates[labels.index(value)]['id']; chosen[r['id']]=mid; used.add(mid)
+            assignments[p['number']]=chosen; populate()
+        all_btn.clicked.connect(lambda: [b.setChecked(b.isEnabled()) for b in boxes]); clear.clicked.connect(lambda: [b.setChecked(False) for b in boxes]); mapping.clicked.connect(map_rows)
+        force.toggled.connect(populate); table.currentCellChanged.connect(show_detail)
+        buttons=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); buttons.button(QDialogButtonBox.Ok).setText("選択製番を一括展開")
+        layout.addWidget(buttons); buttons.rejected.connect(dlg.reject)
+        def execute():
+            selected=[p for p,b in zip(plans,boxes) if p is not None and b.isEnabled() and b.isChecked()]
+            if not selected:
+                QMessageBox.information(dlg,"対象選択","展開対象を選択してください。"); return
+            text="\n".join(f"{p['number']}：追加 {len(p['missing'])}工程 / 既存 {len(p['rows'])}工程" for p in selected)
+            if QMessageBox.question(dlg,"展開内容確認",text+"\n実行しますか？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes: return
+            if force.isChecked():
+                if QMessageBox.warning(dlg,"強制再展開の最終確認","選択製番の組立内部予定日5項目を消去します。部品表・手配・実績は保持されますが、日程の再試算が必要です。\n本当に実行しますか？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes: return
+            try: created,linked,reset=apply_bulk_assembly(self.db.conn,selected,assignments)
+            except (AssemblyExpansionError,sqlite3.Error) as e:
+                QMessageBox.warning(dlg,"展開エラー",str(e)); return
+            self.refresh(); self.on_change(); QMessageBox.information(dlg,"展開完了",f"追加 {created}工程 / 対応付け {linked}工程 / 予定日初期化 {reset}工程"); dlg.accept()
+        buttons.accepted.connect(execute); populate(); dlg.exec()
+
+    def expand_from_assembly_master_legacy(self):
+        """既存生産計画の一行を起点に、未登録の標準組立工程を追加する。"""
+        order_id = self.selected_id()
+        if order_id is None:
+            QMessageBox.information(self, "対象選択", "まず対象製番の生産計画を1行選択してください。")
+            return
+        try:
+            anchor, rows, masters, links = preview_assembly_plan(self.db.conn, order_id)
+        except AssemblyExpansionError as exc:
+            QMessageBox.warning(self, "組立工程マスタ適用", str(exc))
+            return
+        available = [m for m in masters if m['id'] not in set(links.values())]
+        if order_id in links:
+            selected_master = links[order_id]
+            candidates = [m for m in masters if m['id'] == selected_master]
+            if not candidates:
+                QMessageBox.warning(self, "組立工程マスタ適用", "既存行の対応先が現在の機種マスタにありません。")
+                return
+            m = candidates[0]
+            text = f"{format_assembly_master_id(m['id'])} / 工程順{m['process_order']} / {m['process_name']} / LT {m['lead_time_days']}日（対応済み）"
+        else:
+            if not available:
+                QMessageBox.warning(self, "組立工程マスタ適用", "対応可能な未割当の工程マスタがありません。")
+                return
+            choices = [f"{format_assembly_master_id(m['id'])} / 工程順{m['process_order']} / {m['process_name']} / LT {m['lead_time_days']}日" for m in available]
+            text, ok = QInputDialog.getItem(
+                self, "既存行とマスタの対応",
+                f"製番 {anchor['production_no']} / 現在の組立工程 {anchor['assembly_process']}\n"
+                "選択中の生産計画が、どの組立工程マスタに対応するか指定してください。\n"
+                "既存行の内容・日付・部品表は変更しません。", choices, 0, False)
+            if not ok:
+                return
+            selected_master = available[choices.index(text)]['id']
+        # 全工程を適用対象として表示する。個別工程の選択は旧行の対応確認だけ。
+        assigned = set(links.values()) | {selected_master}
+        master_ids = {m['id'] for m in masters}
+        if not assigned <= master_ids or any(r['id'] != order_id and r['id'] not in links for r in rows):
+            QMessageBox.warning(self, "組立工程マスタ適用", "未対応または別機種の既存工程があります。既存行との対応を整理してください。")
+            return
+        planned = [m for m in masters if m['id'] not in assigned]
+        try:
+            customer_due = resolve_customer_due_date(rows) if planned else None
+        except AssemblyExpansionError as exc:
+            QMessageBox.warning(self, "組立工程マスタ適用", str(exc))
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("組立工程マスタから展開")
+        dlg.resize(780, 380)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel(f"機種：{anchor['series']}　製番：{anchor['production_no']}"))
+        layout.addWidget(QLabel(f"適用対象：全{len(masters)}工程　既存：{len(assigned)}件　追加：{len(planned)}件"))
+        table = QTableWidget(len(masters), 5, dlg)
+        table.setHorizontalHeaderLabels(["工程ID", "工程順", "工程名", "標準LT", "処理"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.NoSelection)
+        for i, m in enumerate(masters):
+            status = "維持" if m['id'] in assigned else "追加"
+            if order_id not in links and m['id'] == selected_master:
+                status = "維持（対応付け）"
+            values = [format_assembly_master_id(m['id']), m['process_order'], m['process_name'], f"{m['lead_time_days']}日", status]
+            for j, value in enumerate(values):
+                table.setItem(i, j, QTableWidgetItem(str(value)))
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        layout.addWidget(table)
+        if planned:
+            layout.addWidget(QLabel(f"追加工程の顧客納期：{customer_due or '未設定'}"))
+        layout.addWidget(QLabel("全工程を一括適用します。既存行・日付・部品表は上書きしません。\n追加工程の内部予定日は未設定です。"))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("展開実行")
+        buttons.button(QDialogButtonBox.Cancel).setText("キャンセル")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        if not dlg.exec():
+            return
+        try:
+            count = expand_assembly_plan(self.db.conn, order_id, selected_master)
+        except (AssemblyExpansionError, sqlite3.IntegrityError) as exc:
+            QMessageBox.warning(self, "組立工程マスタ適用エラー", str(exc))
+            return
+        self.on_change()
+        QMessageBox.information(self, "組立工程マスタ適用", f"不足工程を {count} 件追加しました。\n既存行と既存日付は変更していません。")
+
     def import_file(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "生産計画ファイルを選択", str(APP_DIR),
@@ -2767,10 +3241,10 @@ class OrdersWidget(QWidget):
         labels = {
             "series": "製品シリーズ", "production_no": "製番",
             "delivery_user": "納入先ユーザー", "due_date": "顧客納期", "assembly_process": "組立工程",
-            "parts_completion_date": "部品完成日",
+            "parts_completion_date": "部品集結日",
             "parts_issue_start_date": "部品出庫開始日",
             "parts_issue_end_date": "部品出庫完了日",
-            "assembly_start_date": "組立開始日", "witness_date": "立会日",
+            "assembly_start_date": "組立開始日", "assembly_finish_date": "組立完了予定日", "witness_date": "立会日",
             "shipping_date": "出荷予定日", "priority": "優先度",
             "state": "状態", "notes": "備考",
         }
@@ -2813,6 +3287,10 @@ class BomWidget(QWidget):
         bulk_btn = QPushButton("一括アーカイブ／クリア")
         clear_btn = QPushButton("絞り込み解除")
         refresh_btn = QPushButton("更新")
+        for button, kind in ((import_btn, "primary"), (bulk_btn, "danger"),
+                             (clear_btn, "normal"), (refresh_btn, "normal")):
+            _mes_action_button(button, kind)
+        root.addWidget(_mes_action_heading("部品表の操作"))
         controls.addWidget(QLabel("製番")); controls.addWidget(self.production_filter)
         controls.addWidget(import_btn); controls.addWidget(bulk_btn); controls.addWidget(clear_btn)
         controls.addStretch(); controls.addWidget(refresh_btn)
@@ -2883,35 +3361,43 @@ class ProcurementDialog(QDialog):
         self.kind=QComboBox(); self.kind.addItems(db.master_values("procurement_type") or ["材料","加工","購入品","社内加工","検査","納品"]); self.kind.setEditable(True)
         self.details=QComboBox(); self.details.addItems(db.master_values("processing_details")); self.details.setEditable(True)
         self.vendor=QComboBox(); self.vendor.addItems(db.vendor_display_values()); self.vendor.setEditable(True)
-        self.due=DateField(); self.issue=DateField(); self.received=DateField()
+        self.due=DateField(); self.issue=DateField(); self.received=DateField(); self.planned_start=DateField()
+        self.planned_start.set_iso(None)
+        self.requested_due=DateField(); self.requested_due.set_iso(None)
+        self.response_due=DateField(); self.response_due.set_iso(None)
+        self.received.set_iso(None)
         self.status=QComboBox(); self.status.addItems(db.master_values("status") or STATUSES); self.status.setEditable(True); self.notes=QTextEdit(); self.notes.setMaximumHeight(80)
         form.addRow("対象部品",self.part); form.addRow("工程順",self.order); form.addRow("手配区分",self.kind)
-        form.addRow("加工内容",self.details); form.addRow("発注先",self.vendor); form.addRow("納期",self.due)
+        form.addRow("加工内容",self.details); form.addRow("発注先",self.vendor); form.addRow("着手予定日",self.planned_start); form.addRow("計画納期（従来の納期）",self.due)
+        form.addRow("指示納期",self.requested_due)
+        copy_due=QPushButton("計画納期を指示納期へコピー"); copy_due.clicked.connect(lambda: self.requested_due.set_iso(self.due.iso()))
+        form.addRow("",copy_due)
+        form.addRow("回答納期",self.response_due)
         form.addRow("出庫予定日",self.issue); form.addRow("実績入荷日",self.received); form.addRow("ステータス",self.status); form.addRow("備考",self.notes)
         buttons=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); buttons.accepted.connect(self.accept); buttons.rejected.connect(self.reject); form.addRow(buttons)
         if row:
             idx=self.part.findData(row["part_id"]); self.part.setCurrentIndex(max(0,idx)); self.order.setValue(row["process_order"])
             self.kind.setCurrentText(row["procurement_type"]); self.details.setCurrentText(row["processing_details"]); self.vendor.setCurrentText(row["vendor"])
-            self._set_date(self.due,row["due_date"]); self._set_date(self.issue,row["issue_date"]); self._set_date(self.received,row["actual_received_date"])
+            self._set_date(self.planned_start,row["planned_start_date"]); self._set_date(self.due,row["due_date"]); self._set_date(self.issue,row["issue_date"]); self._set_date(self.received,row["actual_received_date"])
+            self.requested_due.set_iso(row["requested_due_date"]); self.response_due.set_iso(row["response_due_date"])
             self.status.setCurrentText(row["status"]); self.notes.setPlainText(row["notes"])
     def _set_date(self, field, value):
-        if value:
-            d=QDate.fromString(value,"yyyy-MM-dd")
-            if d.isValid(): field.setDate(d)
+        field.set_iso(value)
     def data(self):
-        return {"part_id":self.part.currentData(),"process_order":self.order.value(),"procurement_type":self.kind.currentText().strip(),"processing_details":self.details.currentText().strip(),"vendor":self.vendor.currentText().strip(),"due_date":self.due.date().toString("yyyy-MM-dd"),"issue_date":self.issue.date().toString("yyyy-MM-dd"),"actual_received_date":self.received.date().toString("yyyy-MM-dd"),"status":self.status.currentText(),"notes":self.notes.toPlainText().strip()}
+        return {"part_id":self.part.currentData(),"process_order":self.order.value(),"procurement_type":self.kind.currentText().strip(),"processing_details":self.details.currentText().strip(),"vendor":self.vendor.currentText().strip(),"planned_start_date":self.planned_start.iso(),"due_date":self.due.iso(),"requested_due_date":self.requested_due.iso(),"response_due_date":self.response_due.iso(),"issue_date":self.issue.iso(),"actual_received_date":self.received.iso(),"status":self.status.currentText(),"notes":self.notes.toPlainText().strip()}
 
 
 class ProcurementsWidget(QWidget):
     """部品を選び、その部品の持ち回り手配工程を工程順で確認する画面。"""
 
-    PROCESS_HEADERS = ["完了", "工程順", "区分", "加工内容", "発注先", "納期", "出庫予定", "入荷実績", "状態", "判定"]
+    PROCESS_HEADERS = ["完了", "工程順", "区分", "加工内容", "発注先", "納期", "出庫予定", "入荷実績", "状態", "判定", "着手予定", "指示納期", "回答納期", "回答差(日)"]
 
     def __init__(self, db, on_change):
         super().__init__()
         self.db = db
         self.on_change = on_change
         self.current_part_id = None
+        self.current_bulk_id = None
         root = QVBoxLayout(self)
 
         toolbar = QHBoxLayout()
@@ -2921,11 +3407,16 @@ class ProcurementsWidget(QWidget):
         self.problem_only = QCheckBox("要対応工程のみ")
         import_btn = QPushButton("CSV / Excel取り込み")
         bulk_btn = QPushButton("一括アーカイブ／クリア")
-        apply_master = QPushButton("品番工程マスタを適用")
+        apply_master = QPushButton("品番工程マスタで展開")
         add = QPushButton("手配工程を追加")
         edit = QPushButton("選択工程を編集")
         delete = QPushButton("選択工程を削除")
         refresh = QPushButton("更新")
+        for button, kind in ((import_btn, "primary"), (bulk_btn, "danger"),
+                             (apply_master, "primary"), (add, "primary"),
+                             (edit, "normal"), (delete, "danger"), (refresh, "normal")):
+            _mes_action_button(button, kind)
+        root.addWidget(_mes_action_heading("手配工程の操作"))
         toolbar.addWidget(QLabel("製番")); toolbar.addWidget(self.prod)
         toolbar.addWidget(QLabel("部品検索")); toolbar.addWidget(self.search, 1)
         toolbar.addWidget(QLabel("状態")); toolbar.addWidget(self.status_filter)
@@ -2934,20 +3425,39 @@ class ProcurementsWidget(QWidget):
         toolbar.addWidget(add); toolbar.addWidget(edit); toolbar.addWidget(delete); toolbar.addWidget(refresh)
         root.addLayout(toolbar)
 
-        note = QLabel("左で部品を選択すると、右にその部品の材料手配・加工手配・納品工程が工程順で表示されます。")
+        schedule_bar = QHBoxLayout()
+        schedule_btn = _mes_action_button(QPushButton("部品日程の試算"), "primary")
+        schedule_btn.clicked.connect(self.choose_schedule_scope)
+        schedule_bar.addWidget(schedule_btn)
+        requirements_btn = _mes_action_button(QPushButton("製番横断・部品所要量検索"), "normal")
+        requirements_btn.clicked.connect(self.show_requirements)
+        schedule_bar.addWidget(requirements_btn)
+        candidate_btn = _mes_action_button(QPushButton("まとめ手配候補"), "normal")
+        candidate_btn.clicked.connect(self.open_candidates)
+        schedule_bar.addWidget(candidate_btn)
+        registered_btn = _mes_action_button(QPushButton("まとめ手配登録一覧"), "normal")
+        registered_btn.clicked.connect(lambda: show_registered_orders(self, self.db.conn))
+        schedule_bar.addWidget(registered_btn)
+        schedule_bar.addStretch()
+        root.addLayout(schedule_bar)
+        note = QLabel("左は供給対象一覧です。まとめ手配済みの要求元部品は非表示にし、まとめ製番を表示します。右は個別手配工程またはまとめ手配の登録時工程（参考）です。")
         note.setWordWrap(True)
         root.addWidget(note)
 
         splitter = QSplitter(Qt.Horizontal)
         left = QWidget(); left_layout = QVBoxLayout(left); left_layout.setContentsMargins(0,0,0,0)
-        left_title = QLabel("部品一覧")
+        left_title = QLabel("手配対象一覧")
         left_title.setStyleSheet("font-size:16px; font-weight:bold; padding:4px;")
         left_layout.addWidget(left_title)
         self.parts = QTableWidget(0, 6)
-        self.parts.setHorizontalHeaderLabels(["製番", "組立工程", "品番", "品名", "手配個数", "進捗"])
+        self.parts.setHorizontalHeaderLabels(["製番", "手配個数", "組立工程", "品番", "品名", "進捗"])
         self.parts.setSelectionBehavior(QTableWidget.SelectRows)
         self.parts.setSelectionMode(QTableWidget.SingleSelection)
-        self.parts.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.parts.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.parts.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        for c, width in enumerate((165, 90, 110, 140, 160, 90)):
+            self.parts.setColumnWidth(c, width)
+        self.parts.horizontalHeader().sectionDoubleClicked.connect(self.parts.resizeColumnToContents)
         self.parts.horizontalHeader().setStretchLastSection(True)
         self.parts.setAlternatingRowColors(True)
         left_layout.addWidget(self.parts)
@@ -2957,24 +3467,31 @@ class ProcurementsWidget(QWidget):
         self.part_title.setStyleSheet("font-size:18px; font-weight:bold; padding:6px;")
         self.part_meta = QLabel("")
         self.part_meta.setStyleSheet("padding: 0 6px 6px 6px;")
+        self.part_meta.setWordWrap(True)
+        self.part_quantity = QLabel("")
+        self.part_quantity.setStyleSheet("font-size: 18px; font-weight: bold; padding: 0 6px 4px 6px;")
+        self.part_quantity.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.part_progress = QProgressBar(); self.part_progress.setRange(0,100); self.part_progress.setFormat("部品進捗 %p%")
         self.part_progress.setMaximumHeight(24)
         right_layout.addWidget(self.part_title)
+        right_layout.addWidget(self.part_quantity)
         right_layout.addWidget(self.part_meta)
         right_layout.addWidget(self.part_progress)
         self.processes = QTableWidget(0, len(self.PROCESS_HEADERS))
         self.processes.setHorizontalHeaderLabels(self.PROCESS_HEADERS)
         self.processes.setSelectionBehavior(QTableWidget.SelectRows)
         self.processes.setSelectionMode(QTableWidget.SingleSelection)
+        self.processes.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.processes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.processes.horizontalHeader().setStretchLastSection(True)
+        self.processes.horizontalHeader().setStretchLastSection(False)
+        self.processes.horizontalHeader().setSectionResizeMode(9, QHeaderView.Stretch)
         self.processes.setAlternatingRowColors(True)
         right_layout.addWidget(self.processes)
 
         self.detail = QGroupBox("選択工程の詳細")
         dg = QGridLayout(self.detail)
         self.detail_labels = {}
-        for idx, key in enumerate(["工程", "区分", "加工内容", "発注先", "納期", "状態", "判定", "備考"]):
+        for idx, key in enumerate(["工程", "区分", "加工内容", "発注先", "納期", "状態", "判定", "備考", "指示納期", "回答納期", "回答差(日)"]):
             value = QLabel("-"); value.setWordWrap(True); value.setTextInteractionFlags(Qt.TextSelectableByMouse)
             self.detail_labels[key] = value
             dg.addWidget(QLabel(key), idx//4, (idx%4)*2)
@@ -2984,8 +3501,10 @@ class ProcurementsWidget(QWidget):
         splitter.addWidget(left); splitter.addWidget(right); splitter.setStretchFactor(0, 2); splitter.setStretchFactor(1, 5)
         root.addWidget(splitter, 1)
 
+        self.individual_buttons = (add, edit, delete, apply_master, schedule_btn)
         self.parts.itemSelectionChanged.connect(self.select_part)
         self.processes.itemSelectionChanged.connect(self.show_process_detail)
+        self.processes.currentCellChanged.connect(self.show_process_detail)
         self.processes.doubleClicked.connect(self.edit_item)
         self.prod.currentTextChanged.connect(self.refresh)
         self.search.textChanged.connect(self.apply_part_filter)
@@ -3006,8 +3525,22 @@ class ProcurementsWidget(QWidget):
         if target and row["due_date"] > target: return "目標超過"
         return "正常"
 
+    def open_candidates(self):
+        before = {r[0] for r in list_bulk_orders(self.db.conn)}
+        show_candidates(self, self.db.conn)
+        created = [r for r in list_bulk_orders(self.db.conn) if r[0] not in before]
+        if created:
+            # Show the new supply immediately, even if a source order was filtered.
+            self.prod.blockSignals(True)
+            self.prod.setCurrentText("すべて")
+            self.prod.blockSignals(False)
+            self.search.blockSignals(True); self.search.clear(); self.search.blockSignals(False)
+            self.current_bulk_id = created[0][0]
+            self.current_part_id = None
+        self.refresh()
+
     def refresh(self):
-        parts = self.db.list_parts()
+        parts = supply_list_rows(self.db.conn, self.db.list_parts())
         values = sorted({r["production_no"] for r in parts})
         current = self.prod.currentText()
         self.prod.blockSignals(True); self.prod.clear(); self.prod.addItem("すべて"); self.prod.addItems(values)
@@ -3017,48 +3550,85 @@ class ProcurementsWidget(QWidget):
         all_proc = self.db.list_procurements()
         proc_by_part = {}
         for r in all_proc: proc_by_part.setdefault(r["part_id"], []).append(r)
-        previous = self.current_part_id
+        previous = -self.current_bulk_id if self.current_bulk_id else self.current_part_id
+        previous_block = self.parts.blockSignals(True)
+        self.parts.clearSelection()
         self.parts.setRowCount(len(parts))
         select_row = -1
         for i, r in enumerate(parts):
             procs = proc_by_part.get(r["id"], [])
             values_p = [self.progress_for_status(x["status"]) for x in procs]
             progress = round(sum(values_p)/len(values_p)) if values_p else 0
-            vals = [r["production_no"], r["assembly_process"], r["part_no"], r["part_name"], int(r["quantity"] or 0), f"{progress}%"]
+            vals = [r["production_no"], int(r["quantity"] or 0), r["assembly_process"], r["part_no"], r["part_name"], "計画登録" if r["id"] < 0 else f"{progress}%"]
             for c, v in enumerate(vals):
                 item = QTableWidgetItem(str(v))
                 if c == 0: item.setData(Qt.UserRole, r["id"])
-                if c in (4,5): item.setTextAlignment(Qt.AlignRight|Qt.AlignVCenter)
+                if c in (1,5): item.setTextAlignment(Qt.AlignRight|Qt.AlignVCenter)
                 self.parts.setItem(i,c,item)
             if r["id"] == previous: select_row = i
         self.apply_part_filter()
-        if select_row >= 0: self.parts.selectRow(select_row)
-        elif self.parts.rowCount(): self.parts.selectRow(0)
+        if select_row >= 0 and not self.parts.isRowHidden(select_row): self.parts.selectRow(select_row)
         else:
-            self.current_part_id=None; self.load_processes()
+            first = next((i for i in range(self.parts.rowCount()) if not self.parts.isRowHidden(i)), None)
+            if first is not None: self.parts.selectRow(first)
+        self.parts.blockSignals(previous_block)
+        self.select_part()
 
     def apply_part_filter(self):
         term = normalize_header(self.search.text())
         for r in range(self.parts.rowCount()):
-            text = " ".join(self.parts.item(r,c).text() for c in range(4) if self.parts.item(r,c))
+            text = " ".join(self.parts.item(r,c).text() for c in (0,2,3,4) if self.parts.item(r,c))
             self.parts.setRowHidden(r, bool(term) and term not in normalize_header(text))
 
     def select_part(self):
-        items = self.parts.selectedItems()
-        self.current_part_id = items[0].data(Qt.UserRole) if items else None
+        key = self._selected_row_id(self.parts)
+        self.current_bulk_id = -key if key is not None and key < 0 else None
+        self.current_part_id = key if key is not None and key > 0 else None
+        for button in self.individual_buttons:
+            button.setEnabled(self.current_bulk_id is None)
         self.load_processes()
 
+    def load_bulk_processes(self):
+        order = next((r for r in list_bulk_orders(self.db.conn) if r[0] == self.current_bulk_id), None)
+        self.processes.blockSignals(True)
+        self.processes.clearSelection()
+        self.processes.setRowCount(0)
+        self.part_progress.setValue(0)
+        self.part_quantity.clear()
+        self.part_progress.setFormat("工程別進捗：未管理")
+        for label in self.detail_labels.values(): label.setText("-")
+        if order:
+            demands, route = order_details(self.db.conn, order[0])
+            self.part_title.setText(f'{order[1]} / {order[2]}')
+            self.part_quantity.setText(f"まとめ手配個数：{order[3]:,} 個")
+            self.part_meta.setText(f'計画着手 {order[4]} / 納品期限 {order[5]} / 必要 {order[6]}稼働日\n登録時の工程（参考・工程別日程未設定） / 要求元：' + '、'.join(f'{d[0]} {d[2]}個' for d in demands))
+            steps = route[2] if self.status_filter.currentText() in ("すべて", "未手配") else []
+            self.processes.setRowCount(len(steps))
+            for i, step in enumerate(steps):
+                vals = ["",step[0],step[1],step[2],step[3],"","","","計画登録","参考工程", "", "", "", ""]
+                for c, v in enumerate(vals): self.processes.setItem(i,c,QTableWidgetItem(str(v or "")))
+        else:
+            self.part_title.setText("まとめ手配が見つかりません"); self.part_meta.setText("")
+        self.processes.blockSignals(False)
+
+
     def load_processes(self):
+        if self.current_bulk_id is not None:
+            self.load_bulk_processes(); return
+        self.part_progress.setFormat("部品進捗 %p%")
+        self.part_quantity.clear()
         rows = self.db.list_procurements(self.current_part_id) if self.current_part_id else []
         if rows:
             r0=rows[0]
             self.part_title.setText(f'{r0["part_no"]}  {r0["part_name"]}')
-            self.part_meta.setText(f'製番 {r0["production_no"]} / 組立工程 {r0["assembly_process"]} / 手配個数 {int(r0["quantity"] or 0)}')
+            self.part_quantity.setText(f'手配個数：{int(r0["quantity"] or 0):,} 個')
+            self.part_meta.setText(f'製番 {r0["production_no"]} / 組立工程 {r0["assembly_process"]}')
         elif self.current_part_id:
             part = next((r for r in self.db.list_parts() if r["id"]==self.current_part_id), None)
             if part:
                 self.part_title.setText(f'{part["part_no"]}  {part["part_name"]}')
-                self.part_meta.setText(f'製番 {part["production_no"]} / 組立工程 {part["assembly_process"]} / 手配個数 {int(part["quantity"] or 0)} / 手配工程なし')
+                self.part_quantity.setText(f'手配個数：{int(part["quantity"] or 0):,} 個')
+                self.part_meta.setText(f'製番 {part["production_no"]} / 組立工程 {part["assembly_process"]} / 手配工程なし')
         else:
             self.part_title.setText("部品を選択してください"); self.part_meta.setText("")
         status_filter=self.status_filter.currentText(); problem_only=self.problem_only.isChecked()
@@ -3068,35 +3638,50 @@ class ProcurementsWidget(QWidget):
             if status_filter!="すべて" and r["status"]!=status_filter: continue
             if problem_only and judge=="正常" and r["status"]!="未手配": continue
             display.append((r,judge))
+        previous_id = self.selected_id()
+        previous_block = self.processes.blockSignals(True)
+        self.processes.clearSelection()
         self.processes.setRowCount(len(display))
+        select_row = 0
         progress_values=[]
         for i,(r,judge) in enumerate(display):
+            if r["id"] == previous_id: select_row = i
             progress=self.progress_for_status(r["status"]); progress_values.append(progress)
             icon="✔" if progress==100 else "▶" if r["status"] not in ("未手配","") else "□"
-            vals=[icon,r["process_order"],r["procurement_type"],r["processing_details"],r["vendor"],r["due_date"] or "",r["issue_date"] or "",r["actual_received_date"] or "",r["status"],judge]
+            vals=[icon,r["process_order"],r["procurement_type"],r["processing_details"],r["vendor"],r["due_date"] or "",r["issue_date"] or "",r["actual_received_date"] or "",r["status"],judge,r["planned_start_date"] or "",r["requested_due_date"] or "",r["response_due_date"] or "",response_delay(r["requested_due_date"],r["response_due_date"])]
             for c,v in enumerate(vals):
                 item=QTableWidgetItem(str(v))
                 if c==0: item.setData(Qt.UserRole,r["id"])
                 if c in (0,1): item.setTextAlignment(Qt.AlignCenter)
-                if c==8: item.setForeground(QColor({"未手配":"red","発注済":"darkorange","納入済":"blue","入庫済":"purple","出庫済":"green"}.get(str(v),"black")))
-                if c==9: item.setForeground(QColor("green" if judge=="正常" else "red" if judge in ("納期超過","目標超過") else "darkorange"))
+                if c==8: item.setForeground(_mes_status_qcolor({"未手配":"red","発注済":"darkorange","納入済":"blue","入庫済":"purple","出庫済":"green"}.get(str(v),"black")))
+                if c==9: item.setForeground(_mes_status_qcolor("green" if judge=="正常" else "red" if judge in ("納期超過","目標超過") else "darkorange"))
                 self.processes.setItem(i,c,item)
         all_values=[self.progress_for_status(r["status"]) for r in rows]
         self.part_progress.setValue(round(sum(all_values)/len(all_values)) if all_values else 0)
-        if self.processes.rowCount(): self.processes.selectRow(0)
-        else: self.show_process_detail()
+        if self.processes.rowCount(): self.processes.selectRow(select_row)
+        self.processes.blockSignals(previous_block)
+        self.show_process_detail()
+
+    @staticmethod
+    def _selected_row_id(table):
+        rows = table.selectionModel().selectedRows(0)
+        if not rows:
+            return None
+        item = table.item(rows[0].row(), 0)
+        return item.data(Qt.UserRole) if item is not None else None
 
     def selected_id(self):
-        items=self.processes.selectedItems(); return items[0].data(Qt.UserRole) if items else None
+        return self._selected_row_id(self.processes)
 
-    def show_process_detail(self):
+    def show_process_detail(self, *_):
+        if self.current_bulk_id is not None: return
         pid=self.selected_id(); row=self.db.get_procurement(pid) if pid else None
         if not row:
             for lbl in self.detail_labels.values(): lbl.setText("-")
             return
-        full=next((r for r in self.db.list_procurements() if r["id"]==pid),None)
+        full=next((r for r in self.db.list_procurements(row["part_id"]) if r["id"]==pid),None)
         judge=self.judgement(full) if full else "-"
-        values={"工程":str(row["process_order"]),"区分":row["procurement_type"] or "-","加工内容":row["processing_details"] or "-","発注先":row["vendor"] or "-","納期":row["due_date"] or "-","状態":row["status"] or "-","判定":judge,"備考":row["notes"] or "-"}
+        values={"工程":str(row["process_order"]),"区分":row["procurement_type"] or "-","加工内容":row["processing_details"] or "-","発注先":row["vendor"] or "-","納期":row["due_date"] or "-","状態":row["status"] or "-","判定":judge,"備考":row["notes"] or "-", "指示納期":row["requested_due_date"] or "-", "回答納期":row["response_due_date"] or "-", "回答差(日)":response_delay(row["requested_due_date"],row["response_due_date"]) or "-"}
         for k,v in values.items(): self.detail_labels[k].setText(v)
 
     def import_file(self):
@@ -3104,7 +3689,7 @@ class ProcurementsWidget(QWidget):
         if not path: return
         try: data=read_tabular_file(path,PROCUREMENT_HEADER_ALIASES)
         except Exception as exc: QMessageBox.critical(self,"読込エラー",str(exc)); return
-        labels={"production_no":"製番","assembly_process":"組立工程","part_no":"品番","process_order":"工程順","procurement_type":"手配区分","processing_details":"加工内容","vendor":"発注先","due_date":"納期","issue_date":"出庫予定日","actual_received_date":"実績入荷日","status":"ステータス","notes":"備考"}
+        labels={"production_no":"製番","assembly_process":"組立工程","part_no":"品番","process_order":"工程順","procurement_type":"手配区分","processing_details":"加工内容","vendor":"発注先","planned_start_date":"着手予定日","due_date":"納期","requested_due_date":"指示納期","response_due_date":"回答納期","issue_date":"出庫予定日","actual_received_date":"実績入荷日","status":"ステータス","notes":"備考"}
         dlg=ImportDialog(data,labels,PROCUREMENT_HEADER_ALIASES,{"production_no","assembly_process","part_no","process_order"},"手配工程 列対応",self)
         if not dlg.exec(): return
         added,updated,errors=self.db.upsert_procurement_rows(dlg.mapped_rows(),path)
@@ -3112,27 +3697,438 @@ class ProcurementsWidget(QWidget):
         if errors: msg+=f"\n\n未取込・警告: {len(errors)}件\n"+"\n".join(errors[:12])
         QMessageBox.information(self,"取り込み結果",msg); self.on_change()
 
-    def apply_part_master(self):
+    def show_requirements(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("製番横断・部品所要量検索")
+        dlg.resize(1250, 650)
+        layout = QVBoxLayout(dlg)
+        note = QLabel("部品表の必要数量を表示します。残所要量・手配数量・引当数量ではありません。検索によるDB更新はありません。標準合計LTは現行の品番工程マスタの合計、計画合計LTは現カレンダーで数えた登録済み工程の稼働日数の合計です。過去の計算方式は識別できません。納品期限は集結日の直前稼働日です。\n初期検索は本日～本日です。期間制限を外すには各日付の「指定なし」を選択してください。条件クリアで全期間を表示します。")
+        note.setWordWrap(True); layout.addWidget(note)
+        filters = QGridLayout(); fields = {}
+        for i, (key, label) in enumerate((("production_no", "製番"), ("series", "機種"), ("assembly", "組立工程／マスタID"), ("part", "品番・品名"))):
+            field = QLineEdit(); fields[key] = field
+            filters.addWidget(QLabel(label), i//2, (i%2)*2)
+            filters.addWidget(field, i//2, (i%2)*2+1)
+        start = DateField()
+        end = DateField()
+        today = date.today().isoformat()
+        for field in (start, end):
+            field.unset.setText("指定なし")
+            field.unset.toggled.connect(field.editor.setDisabled)
+            field.set_iso(today)
+            field.editor.setEnabled(True)
+        filters.addWidget(QLabel("部品集結日 From"), 2, 0); filters.addWidget(start, 2, 1)
+        filters.addWidget(QLabel("To"), 2, 2); filters.addWidget(end, 2, 3)
+        layout.addLayout(filters)
+        bar = QHBoxLayout(); search = QPushButton("検索"); clear = QPushButton("条件クリア")
+        detail = QPushButton("選択部品の工程別日程"); detail.setEnabled(False)
+        bar.addWidget(search); bar.addWidget(clear); bar.addWidget(detail); bar.addStretch(); layout.addLayout(bar)
+        summary = QLabel(); layout.addWidget(summary)
+        table = QTableWidget(0, 19)
+        table.setHorizontalHeaderLabels(["製番", "機種", "組立工程", "工程マスタID", "品番", "品名", "必要数量", "図番", "材質", "部品集結日", "計画状態", "手配工程数", "未手配以外の工程数", "工程着手予定日", "計画合計LT（現稼働日）", "日程状態（現基準）", "納品期限（現基準）", "標準合計LT（日）", "標準LT参照状態"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setAlternatingRowColors(True)
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        layout.addWidget(table, 1)
+        schedules = {}
+        calendar_snapshot = None
+        def reload():
+            nonlocal calendar_snapshot
+            schedules.clear(); detail.setEnabled(False)
+            try:
+                rows = search_requirements(self.db.conn, **{k:v.text() for k,v in fields.items()}, date_from=start.iso() or None, date_to=end.iso() or None)
+                calendar_snapshot = WorkingCalendar.load(self.db.conn)
+                schedules.update(load_requirement_schedules(self.db.conn, (r[0] for r in rows)))
+                standard_lts = load_standard_lead_times(self.db.conn, (r[5] for r in rows))
+            except (ValueError, sqlite3.Error) as exc:
+                table.setRowCount(0); summary.setText("検索失敗：条件を確認してください。")
+                QMessageBox.warning(dlg, "検索エラー", str(exc)); return
+            table.setSortingEnabled(False); table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                pid, oid, prod, series, assembly, part, name, qty, drawing, material, due, state, master, count, progressed = r
+                vals = [prod, series, assembly, format_assembly_master_id(master) if master is not None else "未連携", part, name, qty, drawing, material, due or "未設定", state, count, progressed]
+                planned_start, total_lt, schedule_state = summarize_requirement_schedule(schedules[pid], due, calendar_snapshot)
+                deadline = requirement_delivery_deadline(due, calendar_snapshot)
+                vals.extend([planned_start or "未設定", total_lt if total_lt is not None else "—", schedule_state, deadline.isoformat() if deadline else "—"])
+                standard_lt, standard_state = standard_lts[part]
+                vals.extend([standard_lt if standard_lt is not None else "—", standard_state])
+                for j, val in enumerate(vals):
+                    item = QTableWidgetItem()
+                    item.setData(Qt.DisplayRole, val if val is not None else "")
+                    if j == 0: item.setData(Qt.UserRole, pid)
+                    table.setItem(i,j,item)
+            table.setSortingEnabled(True)
+            detail.setEnabled(selected_part() in schedules)
+            period = f"{start.iso() or '指定なし'} ～ {end.iso() or '指定なし'}" if start.iso() or end.iso() else "全期間（未設定日を含む）"
+            summary.setText(f"部品表明細：{len(rows)}件 ／ 製番：{len({r[2] for r in rows})}件 ／ 集結日未設定：{sum(not r[10] for r in rows)}件 ／ 検索期間：{period}")
+        def selected_part():
+            row = table.currentRow()
+            item = table.item(row, 0) if row >= 0 else None
+            return item.data(Qt.UserRole) if item is not None else None
+        def show_detail():
+            pid = selected_part()
+            if pid not in schedules:
+                return
+            row = table.currentRow()
+            sub = QDialog(dlg)
+            sub.setWindowTitle("工程別計画日程")
+            sub.resize(950, 440)
+            sublayout = QVBoxLayout(sub)
+            context = QLabel(" / ".join(table.item(row, col).text() for col in (0, 2, 4, 5)))
+            context.setWordWrap(True); sublayout.addWidget(context)
+            explanation = QLabel("登録済み計画日程を表示します。検索時のカレンダーで各工程の着手日～計画納期（両端を含む）の稼働日数を集計します。工程間の空白期間は含みません。過去の計算方式・標準LTを復元するものではありません。未設定の日程は補完しません。")
+            explanation.setWordWrap(True); sublayout.addWidget(explanation)
+            steps = schedules[pid]
+            grid = QTableWidget(len(steps), 7)
+            grid.setHorizontalHeaderLabels(["工程順", "区分", "加工内容", "発注先", "着手予定日", "計画納期", "LT（現稼働日）"])
+            grid.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            grid.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+            for i, step in enumerate(steps):
+                lt = operation_working_days(step, calendar_snapshot)
+                values = [*step[:4], step[4] or "未設定", step[5] or "未設定", lt if lt is not None else "—"]
+                for j, value in enumerate(values):
+                    item = QTableWidgetItem(); item.setData(Qt.DisplayRole, value if value is not None else "")
+                    grid.setItem(i, j, item)
+            grid.resizeColumnsToContents(); sublayout.addWidget(grid)
+            if not steps:
+                sublayout.addWidget(QLabel("手配工程が登録されていません。"))
+            close_detail = QDialogButtonBox(QDialogButtonBox.Close)
+            close_detail.rejected.connect(sub.reject); sublayout.addWidget(close_detail)
+            sub.exec()
+        table.itemSelectionChanged.connect(lambda: detail.setEnabled(selected_part() in schedules))
+        detail.clicked.connect(show_detail)
+        def reset():
+            for field in fields.values(): field.clear()
+            start.set_iso(None); end.set_iso(None); reload()
+        search.clicked.connect(reload); clear.clicked.connect(reset)
+        for field in fields.values(): field.returnPressed.connect(reload)
+        close = QDialogButtonBox(QDialogButtonBox.Close); close.rejected.connect(dlg.reject); layout.addWidget(close)
+        reload()
+        # Size once on opening; subsequent searches preserve user-adjusted widths.
+        table.resizeColumnsToContents()
+        dlg.exec()
+
+    def choose_schedule_scope(self):
+        scopes = ["製番全体の部品", "組立工程単位の部品", "選択した部品のみ"]
+        scope, ok = QInputDialog.getItem(self, "部品日程の試算", "試算範囲（試算だけではDBを変更しません）", scopes, 0, False)
+        if not ok:
+            return
+        if scope == scopes[2]:
+            self.preview_part_schedule()
+        else:
+            self.preview_batch_schedule(assembly_only=(scope == scopes[1]))
+
+    def preview_batch_schedule(self, assembly_only=False):
+        numbers = sorted({r["production_no"] for r in self.db.list_parts()})
+        if not numbers:
+            QMessageBox.information(self, "一括試算", "対象部品がありません。")
+            return
+        current = self.prod.currentText()
+        if current not in numbers and self.current_part_id is not None:
+            part = next((r for r in self.db.list_parts() if r["id"] == self.current_part_id), None)
+            if part:
+                current = part["production_no"]
+        number, ok = QInputDialog.getItem(self, "部品日程の一括試算", "対象製番", numbers, numbers.index(current) if current in numbers else 0, False)
+        if not ok:
+            return
+        assembly = None
+        if assembly_only:
+            parts = [r for r in self.db.list_parts() if r["production_no"] == number]
+            assemblies = sorted({r["assembly_process"] for r in parts})
+            if not assemblies:
+                QMessageBox.information(self, "一括試算", "対象組立工程に部品がありません。")
+                return
+            selected = next((r["assembly_process"] for r in parts if r["id"] == self.current_part_id), None)
+            assembly, ok = QInputDialog.getItem(self, "組立工程単位の試算", "対象組立工程", assemblies, assemblies.index(selected) if selected in assemblies else 0, False)
+            if not ok:
+                return
+        try:
+            results = preview_production_procurement(self.db.conn, number, assembly)
+        except (ProcurementScheduleError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "一括試算できません", str(exc))
+            return
+        dlg = QDialog(self); dlg.setWindowTitle("組立工程別部品日程の一括試算・反映" if assembly_only else "製番別部品日程の一括試算・反映"); dlg.resize(1200, 650)
+        layout = QVBoxLayout(dlg)
+        counts = {k: sum(r["status"] == k for r in results) for k in ("計算成功", "要確認", "計算不可")}
+        layout.addWidget(QLabel(f"製番：{number} / " + (f"組立工程：{assembly} / " if assembly_only else "全組立工程 / ") + f"全{len(results)}部品 / " + " / ".join(f"{k} {v}件" for k,v in counts.items())))
+        note = QLabel("自社標準カレンダーで逆算し、最終納期は部品集結日の直前稼働日とします。検索・状態フィルタに関係なく選択範囲の全登録部品を試算します。上段で部品を選択すると下段に工程明細を表示します。適合マスタが複数ある場合は自動選択しません。選択した部品のみの試算で指定してください。確定時のみ選択した計算成功部品の日程を更新します。手配状態・実績は変更しません。")
+        note.setWordWrap(True); layout.addWidget(note)
+        summary = QTableWidget(len(results), 10)
+        summary.setHorizontalHeaderLabels(["反映", "組立工程", "品番", "品名", "部品集結日", "参照マスタ", "初回着手", "最終納期", "判定", "理由"])
+        summary.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        summary.setSelectionBehavior(QTableWidget.SelectRows); summary.setSelectionMode(QTableWidget.SingleSelection)
+        for i, r in enumerate(results):
+            plan = r["plan"]
+            vals = [r["assembly"], r["part_no"], r["part_name"], r["target"], r["master"], plan[0][6] if plan else "", plan[-1][7] if plan else "", r["status"], r["reason"]]
+            for j, value in enumerate(vals):
+                cell = QTableWidgetItem(str(value)); cell.setToolTip(str(value)); summary.setItem(i, j+1, cell)
+            check = QTableWidgetItem()
+            eligible = r['status'] == '計算成功' and any((p[5], p[9]) != (p[7], p[6]) for p in plan)
+            check.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | (Qt.ItemIsUserCheckable if eligible else Qt.NoItemFlags))
+            check.setCheckState(Qt.Checked if eligible else Qt.Unchecked)
+            summary.setItem(i, 0, check)
+        summary.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        summary.horizontalHeader().setSectionResizeMode(9, QHeaderView.Stretch)
+        detail = QTableWidget(0, 10)
+        detail.setHorizontalHeaderLabels(["工程順", "区分", "加工内容", "発注先", "標準LT（日）", "既存納期", "試算開始", "試算納期", "状態", "既存着手予定"])
+        detail.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        detail.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        def show_detail():
+            idx = summary.currentRow()
+            plan = results[idx]["plan"] if 0 <= idx < len(results) else []
+            detail.setRowCount(len(plan))
+            for i, row in enumerate(plan):
+                for j, value in enumerate(row):
+                    detail.setItem(i, j, QTableWidgetItem(str(value)))
+        summary.itemSelectionChanged.connect(show_detail)
+        split = QSplitter(Qt.Vertical); split.addWidget(summary); split.addWidget(detail); layout.addWidget(split, 1)
+        if results:
+            summary.selectRow(0); show_detail()
+        controls = QHBoxLayout()
+        select_all = QPushButton("反映可能な全件を選択")
+        clear_all = QPushButton("全選択解除")
+        selected_label = QLabel()
+        controls.addWidget(select_all); controls.addWidget(clear_all); controls.addWidget(selected_label); controls.addStretch()
+        layout.insertLayout(layout.indexOf(split), controls)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close); buttons.rejected.connect(dlg.reject)
+        apply_btn = buttons.addButton("選択部品を一括反映", QDialogButtonBox.ActionRole)
+        def selected_results():
+            return [r for i, r in enumerate(results) if summary.item(i, 0).flags() & Qt.ItemIsUserCheckable and summary.item(i, 0).checkState() == Qt.Checked]
+        def update_count(*args):
+            count = len(selected_results())
+            selected_label.setText(f"反映対象：{count}部品")
+            apply_btn.setEnabled(count > 0)
+        def set_all(checked):
+            for i in range(len(results)):
+                cell = summary.item(i, 0)
+                if cell.flags() & Qt.ItemIsUserCheckable:
+                    cell.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        select_all.clicked.connect(lambda: set_all(True))
+        clear_all.clicked.connect(lambda: set_all(False))
+        summary.itemChanged.connect(update_count)
+        update_count()
+        def apply_batch():
+            chosen = selected_results()
+            if not chosen:
+                return
+            if QMessageBox.question(dlg, "一括反映確認", f"選択した{len(chosen)}部品の着手予定日・納期を更新します。既存日付も変更対象です。対象外の部品、手配状態、実績は変更しません。実行しますか？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            try:
+                part_count, step_count = apply_production_procurement(self.db.conn, chosen)
+            except (ProcurementScheduleError, sqlite3.Error) as exc:
+                QMessageBox.warning(dlg, "一括反映できません", str(exc) + "\n更新は取り消されました。再試算してください。")
+                return
+            dlg.accept()
+            self.on_change()
+            self.load_processes()
+            QMessageBox.information(self, "一括反映完了", f"{part_count}部品・{step_count}工程の日程を更新しました。対象外の部品は変更していません。")
+        apply_btn.clicked.connect(apply_batch)
+        layout.addWidget(buttons)
+        dlg.exec()
+
+    def preview_part_schedule(self):
         if self.current_part_id is None:
-            QMessageBox.information(self,"工程マスタ適用","左側から対象部品を選択してください。")
+            QMessageBox.information(self, "部品日程の試算", "左側から対象部品を選択してください。")
             return
-        part=next((r for r in self.db.list_parts() if r["id"]==self.current_part_id),None)
-        if not part: return
-        masters=self.db.matching_route_masters(part["part_no"])
+        part_id = self.current_part_id
+        part = next((r for r in self.db.list_parts() if r["id"] == part_id), None)
+        if not part:
+            return
+        masters = self.db.matching_route_masters(part["part_no"])
         if not masters:
-            QMessageBox.information(self,"工程マスタ適用",f'品番 {part["part_no"]} の工程マスタが登録されていません。\n「マスタ」タブで登録してください。')
+            QMessageBox.warning(self, "部品日程の試算", "対象品番の工程マスタがありません。")
             return
-        labels=[f'{m["route_name"]}（{len(self.db.list_route_steps(m["id"]))}工程）' for m in masters]
-        selected,ok=QInputDialog.getItem(self,"工程マスタ適用",f'{part["part_no"]} に適用する工程マスタ',labels,0,False)
-        if not ok:return
-        master=masters[labels.index(selected)]
-        answer=QMessageBox.question(self,"適用方法","既存の手配工程を削除して、マスタ工程へ置き換えますか？\n\n［はい］置換する\n［いいえ］未登録の工程順だけ追加する",QMessageBox.Yes|QMessageBox.No|QMessageBox.Cancel)
-        if answer==QMessageBox.Cancel:return
-        added,skipped=self.db.apply_route_master(self.current_part_id,master["id"],answer==QMessageBox.Yes)
-        QMessageBox.information(self,"適用結果",f"{added}工程を追加しました。"+(f"\n{skipped}工程は同じ工程順があるためスキップしました。" if skipped else ""))
-        self.on_change()
+        labels = [f'{m["id"]} / {m["route_name"]}' for m in masters]
+        selected, ok = QInputDialog.getItem(self, "部品日程の試算", "参照する品番工程マスタ", labels, 0, False)
+        if not ok:
+            return
+        try:
+            master_id = masters[labels.index(selected)]["id"]
+            expected = prepare_procurement_schedule(self.db.conn, part_id, master_id)
+            context, plan, _ = expected
+        except (ProcurementScheduleError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "試算できません", str(exc))
+            return
+        dlg = QDialog(self); dlg.setWindowTitle("部品日程の試算"); dlg.resize(1080, 420)
+        layout = QVBoxLayout(dlg)
+        label = QLabel(f"製番：{context[1]} / 組立工程：{context[2]} / 品番：{context[0]} / 部品集結日：{context[3]}")
+        label.setWordWrap(True); layout.addWidget(label)
+        note = QLabel("稼働日計算（自社標準カレンダー）。最終納期は部品集結日の直前稼働日。開始日と完了日を含み、工程間の追加余裕なし。確定時のみ着手予定・納期を更新します。手配状態、出庫予定、実績は変更しません。変更対象に手配済み・実績ありの工程が含まれる場合は反映できません。")
+        note.setWordWrap(True); layout.addWidget(note)
+        table = QTableWidget(len(plan), 10)
+        table.setHorizontalHeaderLabels(["工程順", "区分", "加工内容", "発注先", "標準LT（日）", "既存納期", "試算開始", "試算納期", "状態", "既存着手予定"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        for i, row in enumerate(plan):
+            for j, value in enumerate(row):
+                table.setItem(i, j, QTableWidgetItem(str(value)))
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        table.horizontalHeader().setStretchLastSection(True); layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close); buttons.rejected.connect(dlg.reject)
+        apply_btn = buttons.addButton("手配工程へ反映", QDialogButtonBox.ActionRole)
+        def apply_plan():
+            if QMessageBox.question(dlg, "反映確認", "対象部品の着手予定日と納期を試算値で更新します。既存の日付も変更対象です。実行しますか？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            try:
+                count = apply_procurement_schedule(self.db.conn, part_id, master_id, expected)
+            except (ProcurementScheduleError, sqlite3.Error) as exc:
+                QMessageBox.warning(dlg, "反映できません", str(exc))
+                return
+            dlg.accept()
+            self.on_change()
+            self.load_processes()
+            QMessageBox.information(self, "反映完了", f"{count}工程の日程を更新しました。手配状態・出庫予定・実績は変更していません。")
+        apply_btn.clicked.connect(apply_plan)
+        layout.addWidget(buttons); dlg.exec()
+
+    def apply_part_master(self):
+        scopes = ["製番全体の部品", "組立工程単位の部品", "選択した部品のみ"]
+        scope, ok = QInputDialog.getItem(self, "品番工程マスタで展開", "適用範囲", scopes, 0, False)
+        if not ok: return
+        parts = self.db.list_parts()
+        current = next((p for p in parts if p['id'] == self.current_part_id), None)
+        part_id = master_id = None
+        if scope == scopes[2]:
+            if current is None:
+                QMessageBox.information(self, "工程マスタ適用", "左側から対象部品を選択してください。")
+                return
+            part_id = current['id']
+            number, assembly = current['production_no'], current['assembly_process']
+            masters = self.db.matching_route_masters(current['part_no'])
+            if len(masters) > 1:
+                labels = [f"{m['route_name']}（ID:{m['id']}）" for m in masters]
+                selected, ok = QInputDialog.getItem(self, "工程マスタ適用", "適用するマスタ", labels, 0, False)
+                if not ok: return
+                master_id = masters[labels.index(selected)]['id']
+        else:
+            numbers = sorted({p['production_no'] for p in parts})
+            if not numbers:
+                QMessageBox.information(self, "一括展開", "対象部品がありません。")
+                return
+            default = current['production_no'] if current else self.prod.currentText()
+            choices = ["全製番（すべて）"] + numbers if scope == scopes[0] else numbers
+            number, ok = QInputDialog.getItem(self, "一括展開", "対象製番", choices, 0 if scope == scopes[0] else (numbers.index(default) if default in numbers else 0), False)
+            if not ok: return
+            if scope == scopes[0] and number == "全製番（すべて）": number = None
+            assembly = None
+            if scope == scopes[1]:
+                assemblies = sorted({p['assembly_process'] for p in parts if p['production_no'] == number})
+                default = current['assembly_process'] if current and current['production_no'] == number else None
+                assembly, ok = QInputDialog.getItem(self, "一括展開", "対象組立工程", assemblies, assemblies.index(default) if default in assemblies else 0, False)
+                if not ok: return
+        try:
+            results = preview_expansion(self.db.conn, number, assembly, part_id=part_id, master_id=master_id)
+        except (ExpansionError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "一括展開", str(exc)); return
+        dlg = QDialog(self); dlg.setWindowTitle("品番工程マスタの一括展開"); dlg.resize(1100, 650)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel(f"製番：{number or '全製番'} / 組立工程：{assembly if assembly is not None else '全工程'} / 全{len(results)}部品"))
+        note = QLabel("検索・状態フィルタに関係なく指定範囲を対象にします。不足工程のみ追加し、既存工程は維持します。空の初期手配のみ置換可能です。工程競合・進行済みは個別確認してください。")
+        note.setWordWrap(True); layout.addWidget(note)
+        force_box = QCheckBox("既存工程を削除してマスタから再展開する（強制）"); layout.addWidget(force_box)
+        table = QTableWidget(len(results), 9)
+        table.setHorizontalHeaderLabels(["適用", "製番", "組立工程", "品番", "品名", "マスタ", "追加工程数", "判定", "理由"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows); table.setSelectionMode(QTableWidget.SingleSelection)
+        selection_boxes = []
+        def populate():
+            selection_boxes.clear()
+            table.blockSignals(True)
+            table.setRowCount(len(results))
+            for i,r in enumerate(results):
+                eligible = bool(r['action'])
+                check = QCheckBox()
+                check.setEnabled(eligible)
+                check.setChecked(eligible and not force_box.isChecked())
+                holder = QWidget(); check_layout = QHBoxLayout(holder)
+                check_layout.setContentsMargins(4, 0, 4, 0)
+                check_layout.setAlignment(Qt.AlignCenter); check_layout.addWidget(check)
+                table.setCellWidget(i, 0, holder)
+                selection_boxes.append(check)
+                check.clicked.connect(lambda _checked, row=i: table.selectRow(row))
+                for j,v in enumerate([r['production_no'],r['assembly'],r['part_no'],r['part_name'],r['master'],len(r['steps']) if eligible else 0,r['status'],r['reason']],1):
+                    cell=QTableWidgetItem(str(v)); cell.setToolTip(str(v)); table.setItem(i,j,cell)
+            table.blockSignals(False)
+        populate()
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents); table.horizontalHeader().setStretchLastSection(True)
+        controls=QHBoxLayout(); all_btn=QPushButton("展開可能な全件を選択"); none_btn=QPushButton("全選択解除"); count=QLabel()
+        controls.addWidget(all_btn); controls.addWidget(none_btn); controls.addWidget(count); controls.addStretch(); layout.addLayout(controls)
+        detail=QTableWidget(0,6); detail.setHorizontalHeaderLabels(["工程順","区分","加工内容","発注先","標準LT","備考"]); detail.setEditTriggers(QAbstractItemView.NoEditTriggers); detail.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents); detail.horizontalHeader().setStretchLastSection(True)
+        def show_detail(*args):
+            i=table.currentRow(); steps=results[i]['steps'] if 0<=i<len(results) and results[i]['action'] else []
+            detail.setRowCount(len(steps))
+            for j,step in enumerate(steps):
+                for k,key in enumerate(('process_order','procurement_type','processing_details','vendor','lead_time_days','notes')):
+                    detail.setItem(j,k,QTableWidgetItem(str(step[key])))
+        table.currentCellChanged.connect(show_detail)
+        split=QSplitter(Qt.Vertical); split.addWidget(table); split.addWidget(detail); layout.addWidget(split,1)
+        if results: table.selectRow(0); show_detail()
+        buttons=QDialogButtonBox(QDialogButtonBox.Close); buttons.rejected.connect(dlg.reject); apply_btn=buttons.addButton("選択部品を一括展開",QDialogButtonBox.ActionRole); layout.addWidget(buttons)
+        def chosen():
+            return [r for i,r in enumerate(results) if r['action'] and selection_boxes[i].isChecked()]
+        def update(*args):
+            rows=chosen(); count.setText(f"対象：{len(rows)}部品 / {sum(len(r['steps']) for r in rows)}工程 / 初期手配置換 {sum(r['action']=='replace' for r in rows)}件 / 強制再展開 {sum(r['action']=='force' for r in rows)}件"); apply_btn.setEnabled(bool(rows))
+        def set_all(value):
+            for i,r in enumerate(results):
+                if r['action']: selection_boxes[i].setChecked(value)
+            update()
+        all_btn.clicked.connect(lambda: set_all(True)); none_btn.clicked.connect(lambda: set_all(False)); update()
+        for check in selection_boxes: check.toggled.connect(update)
+        def change_mode(enabled):
+            nonlocal results
+            try:
+                results = preview_expansion(self.db.conn, number, assembly, force=enabled, part_id=part_id, master_id=master_id)
+            except (ExpansionError, sqlite3.Error) as exc:
+                QMessageBox.warning(dlg,"一括展開",str(exc)); dlg.reject(); return
+            note.setText("強制再展開：既存工程・計画日程・発注先・備考を削除します。対象を選択してください（全件選択も可能）。業務状態の制限は解除されます。関連する製作指示・実績は別テーブルに残ります。" if enabled else "通常展開：不足工程のみ追加し、既存工程を維持します。")
+            populate()
+            for check in selection_boxes: check.toggled.connect(update)
+            all_btn.setText("強制再展開可能な全件を選択" if enabled else "展開可能な全件を選択")
+            show_detail(); update()
+        force_box.toggled.connect(change_mode)
+        def apply():
+            rows=chosen()
+            if not rows: return
+            forced = [r for r in rows if r['action']=='force']
+            message = f"{len(rows)}部品を展開します。空の初期手配置換：{sum(r['action']=='replace' for r in rows)}件。"
+            if forced:
+                message += f"\n強制再展開：{len(forced)}部品、削除する既存工程：{sum(len(r['old']) for r in forced)}件。計画日程・発注先・備考・発注状態・指示／回答納期・入荷情報等も失われます。別テーブルの製作指示・加工実績等は残り、不整合が生じる可能性があります。"
+                details = "\n".join(f"{r['production_no']} / {r['assembly']} / {r['part_no']}：{len(r['old'])}工程削除 → {len(r['steps'])}工程追加／{r['reason']}" for r in forced)
+            review = QMessageBox(dlg); review.setWindowTitle("一括展開確認")
+            review.setIcon(QMessageBox.Warning if forced else QMessageBox.Question)
+            review.setText(message + "\n実行しますか？")
+            if forced: review.setDetailedText(details)
+            review.setStandardButtons(QMessageBox.Yes | QMessageBox.No); review.setDefaultButton(QMessageBox.No)
+            if review.exec() != QMessageBox.Yes: return
+            if forced:
+                final = QDialog(dlg); final.setWindowTitle("強制再展開の最終確認")
+                final_layout = QVBoxLayout(final)
+                warning = QLabel("既存工程を削除します。通常の操作では取り消せません。関連する別テーブルの情報は残ります。\n本当に実行しますか？")
+                warning.setWordWrap(True); final_layout.addWidget(warning)
+                confirm = QCheckBox("影響を理解し、自身の判断で強制再展開を実行します。")
+                final_layout.addWidget(confirm)
+                final_buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+                execute = final_buttons.addButton("強制再展開を実行", QDialogButtonBox.AcceptRole)
+                execute.setEnabled(False); execute.setAutoDefault(False)
+                cancel = final_buttons.button(QDialogButtonBox.Cancel); cancel.setDefault(True)
+                confirm.toggled.connect(execute.setEnabled)
+                final_buttons.accepted.connect(final.accept); final_buttons.rejected.connect(final.reject)
+                final_layout.addWidget(final_buttons)
+                if not final.exec() or not confirm.isChecked(): return
+            try:
+                n,steps,replaced=apply_expansion(self.db.conn,rows)
+            except (ExpansionError,sqlite3.Error) as exc:
+                QMessageBox.warning(dlg,"一括展開できません",str(exc)+"\n更新は取り消されました。"); return
+            dlg.accept(); self.on_change(); self.load_processes()
+            QMessageBox.information(self,"一括展開完了",f"{n}部品・{steps}工程を展開しました。置換（初期手配・強制）：{replaced}件。")
+        apply_btn.clicked.connect(apply); dlg.exec()
 
     def add_item(self):
+        if self.current_bulk_id is not None: return
         if not self.db.part_choices(): QMessageBox.information(self,"手配追加","先に部品表へ部品を登録してください。"); return
         dlg=ProcurementDialog(self.db,parent=self)
         if self.current_part_id is not None:
@@ -3173,13 +4169,13 @@ class ProgressTreeWidget(QWidget):
         self.production_filter=QComboBox(); self.production_filter.addItem("すべて")
         self.mode_filter=QComboBox(); self.mode_filter.addItems(["すべて","要対応のみ","未完了のみ"])
         self.search=QLineEdit(); self.search.setPlaceholderText("製番・部品・加工内容・発注先を検索")
-        expand_btn=QPushButton("すべて展開"); collapse_btn=QPushButton("折りたたむ"); refresh_btn=QPushButton("更新")
+        expand_btn=_mes_action_button(QPushButton("すべて展開")); collapse_btn=_mes_action_button(QPushButton("折りたたむ")); refresh_btn=_mes_action_button(QPushButton("更新"))
         bar.addWidget(QLabel("製番")); bar.addWidget(self.production_filter); bar.addWidget(QLabel("表示")); bar.addWidget(self.mode_filter)
         bar.addWidget(QLabel("検索")); bar.addWidget(self.search,1); bar.addWidget(expand_btn); bar.addWidget(collapse_btn); bar.addWidget(refresh_btn)
         root.addLayout(bar)
         scope_bar=QHBoxLayout()
         self.drilldown_label=QLabel("")
-        self.drilldown_clear_btn=QPushButton("要対応の絞り込みを解除")
+        self.drilldown_clear_btn=_mes_action_button(QPushButton("要対応の絞り込みを解除"))
         self.drilldown_label.setStyleSheet("font-weight:bold; color:#b45309; padding:4px;")
         self.drilldown_label.hide(); self.drilldown_clear_btn.hide()
         scope_bar.addWidget(self.drilldown_label,1); scope_bar.addWidget(self.drilldown_clear_btn)
@@ -3207,7 +4203,7 @@ class ProgressTreeWidget(QWidget):
         for i,key in enumerate(["種別","製番","組立工程","品番","工程順","加工内容","発注先","納期","状態","判定"]):
             val=QLabel("-"); val.setWordWrap(True); val.setTextInteractionFlags(Qt.TextSelectableByMouse); self.detail_fields[key]=val
             ig.addWidget(QLabel(key),i,0); ig.addWidget(val,i,1)
-        self.edit_btn=QPushButton("この手配工程を編集"); self.edit_btn.setEnabled(False); self.edit_btn.clicked.connect(self.edit_selected)
+        self.edit_btn=_mes_action_button(QPushButton("この手配工程を編集"), "primary"); self.edit_btn.setEnabled(False); self.edit_btn.clicked.connect(self.edit_selected)
         dl.addWidget(self.detail_title); dl.addWidget(self.detail_progress); dl.addWidget(self.detail_status); dl.addWidget(cause_box); dl.addWidget(info_box); dl.addWidget(self.edit_btn); dl.addStretch()
         splitter.addWidget(detail); splitter.setStretchFactor(0,5); splitter.setStretchFactor(1,2)
         root.addWidget(splitter,1)
@@ -3292,13 +4288,13 @@ class ProgressTreeWidget(QWidget):
             item=QTreeWidgetItem([f'      {mark} {row["process_order"]}: {row["processing_details"] or "（内容未設定）"}',f'{row["procurement_type"]} / {row["procurement_status"]}',"",row["procurement_due_date"] or "",row["vendor"] or "",judge])
             item.setData(0,Qt.UserRole,"procurement"); item.setData(0,Qt.UserRole+1,row["procurement_id"]); item.setData(0,Qt.UserRole+2,pid)
             item.setData(0,Qt.UserRole+3,{"production_no":row["production_no"],"assembly_process":row["assembly_process"],"part_no":row["part_no"],"part_name":row["part_name"],"process_order":row["process_order"],"processing_details":row["processing_details"],"vendor":row["vendor"],"due":row["procurement_due_date"],"status":row["procurement_status"],"judge":judge,"progress":progress})
-            item.setForeground(5,QColor(color)); parts[pid]["item"].addChild(item); self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); parts[pid]["progress"].append(progress)
+            item.setForeground(5,_mes_status_qcolor(color)); parts[pid]["item"].addChild(item); self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); parts[pid]["progress"].append(progress)
             if problem: parts[pid]["problems"].append(f'{row["processing_details"] or "工程未設定"}：{judge}（{row["vendor"] or "発注先未設定"}）')
         for pid,info in parts.items():
             item=info["item"]
             if mode!="すべて" and item.childCount()==0: item.parent().removeChild(item); continue
             progress=round(sum(info["progress"])/len(info["progress"])) if info["progress"] else 0; item.setData(0,Qt.UserRole+3,{"progress":progress,"problems":info["problems"]})
-            self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); item.setText(5,f'要対応 {len(info["problems"])}件' if info["problems"] else ('完了' if progress==100 else '進行中')); item.setForeground(5,QColor('red' if info["problems"] else 'green' if progress==100 else 'blue'))
+            self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); item.setText(5,f'要対応 {len(info["problems"])}件' if info["problems"] else ('完了' if progress==100 else '進行中')); item.setForeground(5,_mes_status_qcolor('red' if info["problems"] else 'green' if progress==100 else 'blue'))
             orders[info["order_id"]]["progress"].append(progress); orders[info["order_id"]]["problems"].extend(info["problems"])
         for oid,info in orders.items():
             item=info["item"]
@@ -3307,7 +4303,7 @@ class ProgressTreeWidget(QWidget):
                 if idx>=0:self.tree.takeTopLevelItem(idx)
                 continue
             progress=round(sum(info["progress"])/len(info["progress"])) if info["progress"] else 0; item.setData(0,Qt.UserRole+3,{"progress":progress,"problems":info["problems"]})
-            self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); item.setText(5,f'要対応 {len(info["problems"])}件' if info["problems"] else ('完了' if progress==100 else '進行中')); item.setForeground(5,QColor('red' if info["problems"] else 'green' if progress==100 else 'blue'))
+            self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); item.setText(5,f'要対応 {len(info["problems"])}件' if info["problems"] else ('完了' if progress==100 else '進行中')); item.setForeground(5,_mes_status_qcolor('red' if info["problems"] else 'green' if progress==100 else 'blue'))
         self.summary.setText(f'表示: 生産計画 {self.tree.topLevelItemCount()}件 / 手配工程 {total_proc}件 / 完了 {completed_proc}件 / 要対応 {problem_proc}件')
         self.tree.expandToDepth(1); self.apply_search(); self.update_detail()
 
@@ -3471,13 +4467,15 @@ class CommonMastersWidget(QWidget):
     def _vendor_tab(self):
         page=QWidget(); lay=QVBoxLayout(page); bar=QHBoxLayout()
         for label,slot in (("追加",self.add_vendor),("編集",self.edit_vendor),("削除",self.delete_vendor),("CSV / Excel取り込み",self.import_vendors),("Excel貼り付け",self.paste_vendors)):
-            b=QPushButton(label); b.clicked.connect(slot); bar.addWidget(b)
+            kind = "danger" if "削除" in label else "primary" if "追加" in label or "登録" in label else "normal"
+            b=_mes_action_button(QPushButton(label), kind); b.clicked.connect(slot); bar.addWidget(b)
         bar.addStretch(); lay.addLayout(bar); hint=QLabel("コードと名称は重複不可です。Excelの複数行を『コード／名称／備考』の順でコピーし、そのまま貼り付けできます。"); hint.setWordWrap(True); lay.addWidget(hint)
         self.vendor_table=QTableWidget(0,3); self.vendor_table.setHorizontalHeaderLabels(["発注先コード","発注先名称","備考"]); self.vendor_table.setSelectionBehavior(QTableWidget.SelectRows); self.vendor_table.setSelectionMode(QTableWidget.SingleSelection); self.vendor_table.horizontalHeader().setStretchLastSection(True); self.vendor_table.doubleClicked.connect(self.edit_vendor); lay.addWidget(self.vendor_table); self.tabs.addTab(page,"発注先")
     def _choice_tab(self,category,label,is_status):
         page=QWidget(); lay=QVBoxLayout(page); bar=QHBoxLayout()
         for text,slot in (("追加",lambda _=False,c=category:self.add_choice(c)),("編集",lambda _=False,c=category:self.edit_choice(c)),("削除",lambda _=False,c=category:self.delete_choice(c)),("Excel貼り付け",lambda _=False,c=category:self.paste_choices(c))):
-            b=QPushButton(text); b.clicked.connect(slot); bar.addWidget(b)
+            kind = "danger" if "削除" in text else "primary" if "追加" in text or "登録" in text else "normal"
+            b=_mes_action_button(QPushButton(text), kind); b.clicked.connect(slot); bar.addWidget(b)
         bar.addStretch(); lay.addLayout(bar); cols=["名称","表示順"]+(["進捗率"] if is_status else []); table=QTableWidget(0,len(cols)); table.setHorizontalHeaderLabels(cols); table.setSelectionBehavior(QTableWidget.SelectRows); table.setSelectionMode(QTableWidget.SingleSelection); table.horizontalHeader().setStretchLastSection(True); table.doubleClicked.connect(lambda _idx,c=category:self.edit_choice(c)); lay.addWidget(table); self.tables[category]=table; self.tabs.addTab(page,label)
     def selected_id(self,table):
         items=table.selectedItems(); return items[0].data(Qt.UserRole) if items else None
@@ -3565,11 +4563,20 @@ class MastersWidget(QWidget):
     def __init__(self,db,on_change):
         super().__init__(); self.db=db; self.on_change=on_change; self.current_master_id=None
         root=QVBoxLayout(self)
-        title_bar=QHBoxLayout(); title=QLabel("マスタ"); title.setStyleSheet("font-size: 18px; font-weight: bold;"); title_bar.addWidget(title); title_bar.addStretch(); bulk_btn=QPushButton("一括アーカイブ／クリア／復帰"); title_bar.addWidget(bulk_btn); root.addLayout(title_bar)
+        title_bar=QHBoxLayout(); title=QLabel("マスタ"); title.setStyleSheet("font-size: 18px; font-weight: bold;"); title_bar.addWidget(title); title_bar.addStretch(); bulk_btn=_mes_action_button(QPushButton("一括アーカイブ／クリア／復帰"), "danger"); title_bar.addWidget(bulk_btn); root.addLayout(title_bar)
         bulk_btn.clicked.connect(lambda: open_data_management(self, self.db, self.on_change, "route_masters"))
         self.tabs=QTabWidget(); root.addWidget(self.tabs)
         route=QWidget(); layout=QVBoxLayout(route)
         bar=QHBoxLayout(); addm=QPushButton("品番工程マスタ追加"); editm=QPushButton("名称編集"); delm=QPushButton("削除"); imp=QPushButton("CSV / Excel取り込み"); adds=QPushButton("工程追加"); edits=QPushButton("工程編集"); dels=QPushButton("工程削除")
+        for button, kind in ((addm, "primary"), (editm, "normal"),
+                             (delm, "danger"), (imp, "primary"),
+                             (adds, "primary"), (edits, "normal"), (dels, "danger")):
+            _mes_action_button(button, kind)
+        layout.addWidget(_mes_action_heading("工程マスタの操作"), 0)
+        filter_bar = QHBoxLayout(); filter_bar.addWidget(QLabel("品番検索"))
+        self.route_filter = QLineEdit(); self.route_filter.setPlaceholderText("品番の一部を入力")
+        filter_bar.addWidget(self.route_filter); filter_clear = QPushButton("条件クリア"); filter_bar.addWidget(filter_clear)
+        layout.addLayout(filter_bar)
         for w in (addm,editm,delm,imp): bar.addWidget(w)
         bar.addStretch()
         for w in (adds,edits,dels): bar.addWidget(w)
@@ -3577,17 +4584,27 @@ class MastersWidget(QWidget):
         split=QSplitter(Qt.Horizontal)
         self.master_table=QTableWidget(0,4); self.master_table.setHorizontalHeaderLabels(["品番","工程マスタ名","工程数","備考"]); self.master_table.setSelectionBehavior(QTableWidget.SelectRows); self.master_table.setSelectionMode(QTableWidget.SingleSelection); self.master_table.horizontalHeader().setStretchLastSection(True)
         self.step_table=QTableWidget(0,7); self.step_table.setHorizontalHeaderLabels(["工程順","区分","加工内容","標準発注先","標準LT（日）","備考",""]); self.step_table.setSelectionBehavior(QTableWidget.SelectRows); self.step_table.setSelectionMode(QTableWidget.SingleSelection); self.step_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents); self.step_table.horizontalHeader().setStretchLastSection(True)
-        split.addWidget(self.master_table); split.addWidget(self.step_table); split.setStretchFactor(0,2); split.setStretchFactor(1,4); layout.addWidget(split)
+        split.addWidget(self.master_table); split.addWidget(self.step_table); split.setStretchFactor(0,2); split.setStretchFactor(1,4); layout.addWidget(split, 1)
         self.tabs.addTab(route,"品番別 持ち回り工程")
+        self.assembly_masters = AssemblyMastersWidget(self.db, self.on_change)
+        self.tabs.addTab(self.assembly_masters, "組立工程マスタ")
         self.common_masters=CommonMastersWidget(self.db,self.on_change); self.tabs.addTab(self.common_masters,"共通マスタ編集")
+        self.working_calendar = WorkingCalendarWidget(self.db)
+        self.tabs.addTab(self.working_calendar, "稼働日カレンダー")
         self.master_table.itemSelectionChanged.connect(self.select_master); addm.clicked.connect(self.add_master); editm.clicked.connect(self.edit_master); delm.clicked.connect(self.delete_master); imp.clicked.connect(self.import_master); adds.clicked.connect(self.add_step); edits.clicked.connect(self.edit_step); dels.clicked.connect(self.delete_step); self.step_table.doubleClicked.connect(self.edit_step)
+
+        self.route_filter.textChanged.connect(self.refresh_route_masters)
+        filter_clear.clicked.connect(self.route_filter.clear)
 
     def selected_master_id(self):
         items=self.master_table.selectedItems(); return items[0].data(Qt.UserRole) if items else None
     def selected_step_id(self):
         items=self.step_table.selectedItems(); return items[0].data(Qt.UserRole) if items else None
-    def refresh(self):
-        previous=self.current_master_id; rows=self.db.list_route_masters(); self.master_table.setRowCount(len(rows)); selected=-1
+    def refresh_route_masters(self, *_):
+        previous=self.current_master_id
+        term=self.route_filter.text().strip().casefold()
+        rows=[r for r in self.db.list_route_masters() if term in r["part_no"].casefold()]
+        self.master_table.blockSignals(True); self.master_table.clearSelection(); self.master_table.setRowCount(len(rows)); selected=-1
         for i,r in enumerate(rows):
             vals=[r["part_no"],r["route_name"],r["step_count"],r["notes"]]
             for c,v in enumerate(vals):
@@ -3597,8 +4614,13 @@ class MastersWidget(QWidget):
             if r["id"]==previous:selected=i
         if selected>=0:self.master_table.selectRow(selected)
         elif rows:self.master_table.selectRow(0)
-        else:self.current_master_id=None; self.load_steps()
+        self.master_table.blockSignals(False)
+        self.select_master()
+    def refresh(self):
+        self.refresh_route_masters()
         self.common_masters.refresh()
+        self.assembly_masters.refresh()
+        self.working_calendar.refresh()
     def select_master(self): self.current_master_id=self.selected_master_id(); self.load_steps()
     def load_steps(self):
         rows=self.db.list_route_steps(self.current_master_id) if self.current_master_id else []; self.step_table.setRowCount(len(rows))
@@ -3661,19 +4683,1069 @@ class MastersWidget(QWidget):
 
 
 
+# UIテーマ。処理・DBには影響させず、QtのPaletteとスタイルシートで切り替える。
+# QActionからの変更と次回起動時の復元にはQSettingsを利用する。
+THEME_ORGANIZATION = "YAMA AYATO"
+THEME_APPLICATION = "production_manager"
+
+
+def _mes_action_button(button, kind="normal"):
+    """役割だけを付与する。配色はアプリ全体のテーマ側で一元管理する。"""
+    button.setMinimumHeight(34)
+    button.setProperty("mesKind", kind)
+    return button
+
+
+def _mes_action_heading(title):
+    label = QLabel(title)
+    label.setProperty("mesHeading", True)
+    return label
+
+
+def _mes_theme_stylesheet(dark: bool) -> str:
+    """Fusionの標準部品と、MES固有の操作ボタンを同じテーマで描画する。"""
+    if dark:
+        bg, surface, elevated, fg, muted, border = (
+            "#171c25", "#222b38", "#2d3949", "#e8eef8", "#b5c3d6", "#425269"
+        )
+        tab, selected, hover, input_bg = "#273344", "#335b84", "#33465e", "#1c2532"
+        primary, primary_hover, primary_border = "#3078bc", "#438ed1", "#62a0da"
+        normal_bg, normal_fg, normal_border = "#30445e", "#e0eeff", "#55769a"
+        danger_bg, danger_fg, danger_border = "#613943", "#ffdddd", "#b66b78"
+        heading_bg, heading_fg, heading_border = "#293b52", "#d7e9ff", "#63a1dc"
+        highlight_text = "#ffffff"
+    else:
+        bg, surface, elevated, fg, muted, border = (
+            "#f3f6fb", "#ffffff", "#f0f5fa", "#243246", "#586b82", "#c4d1de"
+        )
+        tab, selected, hover, input_bg = "#edf3f9", "#c6dff6", "#e1ecf7", "#ffffff"
+        primary, primary_hover, primary_border = "#175a9d", "#286db1", "#114578"
+        normal_bg, normal_fg, normal_border = "#e8f1fb", "#153b63", "#acc7e5"
+        danger_bg, danger_fg, danger_border = "#fff1f0", "#9d2822", "#dfaaa6"
+        heading_bg, heading_fg, heading_border = "#eef5fc", "#174b7a", "#387db7"
+        highlight_text = "#ffffff"
+    # アプリの配置先を基準に矢印画像を参照（起動時の作業ディレクトリに依存しない）。
+    arrow_dir = (APP_DIR / "ui_assets").as_posix()
+    arrow_theme = "dark" if dark else "light"
+    # 色コードは固定の開発テーマ値。ユーザー入力をスタイルシートに埋め込まない。
+    return f"""
+    QMainWindow, QDialog {{ background-color: {bg}; color: {fg}; }}
+    QWidget {{ color: {fg}; }}
+    QTabWidget::pane {{ border: 1px solid {border}; background: {surface}; }}
+    QTabBar::tab {{ background: {tab}; color: {fg}; border: 1px solid {border};
+                    padding: 8px 15px; min-width: 54px; }}
+    QTabBar::tab:selected {{ background: {selected}; font-weight: bold; }}
+    QTabBar::tab:hover {{ background: {hover}; }}
+    QGroupBox {{ border: 1px solid {border}; border-radius: 5px;
+                 margin-top: 9px; padding-top: 8px; font-weight: 600; }}
+    QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; }}
+    QTableWidget, QTreeWidget, QTableView, QTreeView, QListView {{
+        background-color: {surface}; alternate-background-color: {elevated};
+        color: {fg}; gridline-color: {border}; border: 1px solid {border};
+        selection-background-color: {selected}; selection-color: {fg};
+    }}
+    QHeaderView::section {{ background: {elevated}; color: {fg};
+                            border: 1px solid {border}; padding: 5px; }}
+    QLineEdit, QSpinBox, QDateEdit, QComboBox, QTextEdit {{
+        background-color: {input_bg}; color: {fg}; border: 1px solid {border};
+        border-radius: 4px; padding: 4px;
+    }}
+    QSpinBox {{ padding-right: 24px; min-height: 28px; }}
+    QSpinBox::up-button, QSpinBox::down-button {{
+        subcontrol-origin: border; width: 22px;
+        background: {elevated}; border-left: 1px solid {border};
+    }}
+    QSpinBox::up-button {{ subcontrol-position: top right; border-top-right-radius: 4px;
+                           border-bottom: 1px solid {border}; }}
+    QSpinBox::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 4px; }}
+    QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {hover}; }}
+    QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {{ background: {selected}; }}
+    QSpinBox::up-arrow {{ image: url("{arrow_dir}/{arrow_theme}_up.png"); width: 10px; height: 7px; }}
+    QSpinBox::down-arrow {{ image: url("{arrow_dir}/{arrow_theme}_down.png"); width: 10px; height: 7px; }}
+    QSpinBox::up-arrow:disabled, QSpinBox::up-arrow:off {{ image: url("{arrow_dir}/{arrow_theme}_up_disabled.png"); }}
+    QSpinBox::down-arrow:disabled, QSpinBox::down-arrow:off {{ image: url("{arrow_dir}/{arrow_theme}_down_disabled.png"); }}
+    QComboBox QAbstractItemView {{ background: {surface}; color: {fg};
+                                  selection-background-color: {selected}; }}
+    QPushButton {{ background: {elevated}; color: {fg}; border: 1px solid {border};
+                   border-radius: 5px; padding: 6px 12px; min-height: 21px; }}
+    QPushButton:hover {{ background: {hover}; }}
+    QPushButton:disabled {{ color: {muted}; border-color: {border}; }}
+    QPushButton[mesKind="primary"] {{ background: {primary}; color: {highlight_text};
+                                      border: 1px solid {primary_border}; font-weight: 600; }}
+    QPushButton[mesKind="primary"]:hover {{ background: {primary_hover}; }}
+    QPushButton[mesKind="normal"] {{ background: {normal_bg}; color: {normal_fg};
+                                     border: 1px solid {normal_border}; font-weight: 600; }}
+    QPushButton[mesKind="normal"]:hover {{ background: {hover}; }}
+    QPushButton[mesKind="danger"] {{ background: {danger_bg}; color: {danger_fg};
+                                     border: 1px solid {danger_border}; font-weight: 600; }}
+    QPushButton[mesKind="danger"]:hover {{ border: 2px solid {danger_border}; }}
+    QLabel[mesHeading="true"] {{ font-weight: bold; color: {heading_fg};
+                                  background: {heading_bg}; border-left: 4px solid {heading_border};
+                                  padding: 5px 8px; }}
+    QMenuBar, QMenu, QStatusBar {{ background: {surface}; color: {fg}; }}
+    QMenu::item:selected {{ background: {selected}; }}
+    QToolTip {{ color: {fg}; background: {elevated}; border: 1px solid {border}; }}
+    QProgressBar {{ border: 1px solid {border}; background: {surface};
+                    color: {fg}; text-align: center; border-radius: 3px; }}
+    QProgressBar::chunk {{ background: {primary}; }}
+    QSplitter::handle {{ background: {border}; }}
+    """
+
+
+def _apply_mes_theme(app: QApplication, dark: bool) -> None:
+    app.setStyle("Fusion")
+    palette = QPalette()
+    if dark:
+        roles = {
+            QPalette.Window: "#171c25", QPalette.WindowText: "#e8eef8",
+            QPalette.Base: "#222b38", QPalette.AlternateBase: "#2d3949",
+            QPalette.ToolTipBase: "#2d3949", QPalette.ToolTipText: "#e8eef8",
+            QPalette.Text: "#e8eef8", QPalette.Button: "#30445e",
+            QPalette.ButtonText: "#e8eef8", QPalette.Highlight: "#335b84",
+            QPalette.HighlightedText: "#ffffff", QPalette.PlaceholderText: "#9cacc0",
+            QPalette.Link: "#75b7f0", QPalette.BrightText: "#eab48f",
+        }
+    else:
+        roles = {
+            QPalette.Window: "#f3f6fb", QPalette.WindowText: "#243246",
+            QPalette.Base: "#ffffff", QPalette.AlternateBase: "#f0f5fa",
+            QPalette.ToolTipBase: "#ffffff", QPalette.ToolTipText: "#243246",
+            QPalette.Text: "#243246", QPalette.Button: "#e8f1fb",
+            QPalette.ButtonText: "#243246", QPalette.Highlight: "#c6dff6",
+            QPalette.HighlightedText: "#243246", QPalette.PlaceholderText: "#67798c",
+            QPalette.Link: "#175a9d", QPalette.BrightText: "#984b30",
+        }
+    for role, color in roles.items():
+        palette.setColor(role, QColor(color))
+    app.setPalette(palette)
+    app.setStyleSheet(_mes_theme_stylesheet(dark))
+
+
+class WorkOrdersWidget(QWidget):
+    """製番独立の製作指示と専用の工程状態を管理。旧part_id工程は別管理。"""
+    def __init__(self, db, on_change):
+        super().__init__()
+        self.db = db
+        self.on_change = on_change
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "製番から独立した製作指示と工程実績を管理します。"
+            "既存の『加工実績』タブ（製番別部品）や手配状況は変更しません。"
+            "工程ごとの数量実績は追記できます。再加工・検査・入庫・製番引当は未対応です。")
+        explanation.setWordWrap(True)
+        explanation.setStyleSheet("font-size:11px; padding:3px 2px;")
+        layout.addWidget(explanation)
+        layout.addWidget(_mes_action_heading("製作指示の操作"))
+        actions = QHBoxLayout()
+        add_button = _mes_action_button(QPushButton("＋ 製作指示を登録"), "primary")
+        add_button.clicked.connect(self.add_order)
+        reload_button = _mes_action_button(QPushButton("一覧を更新"))
+        reload_button.clicked.connect(self.refresh)
+        route_button = _mes_action_button(QPushButton("工程マスタから工程と予定日を展開…"), "primary")
+        route_button.clicked.connect(self.expand_selected_route)
+        actions.addWidget(add_button)
+        actions.addWidget(route_button)
+        actions.addWidget(reload_button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["製作指示番号", "品番", "指示数量", "必要日", "工程ルートID", "備考"])
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.itemSelectionChanged.connect(self.refresh_operations)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(QLabel("工程別実績一覧（処理・良品・不良はそれぞれ累計数量）"))
+        self.operation_table = QTableWidget(0, 13)
+        self.operation_table.setHorizontalHeaderLabels(
+            ["工程順", "作業内容", "担当区分", "担当部署／発注先", "工程状態",
+             "着手可否", "完了日", "着手予定日", "完成予定日", "処理累計", "良品累計", "不良累計", "次工程引渡累計"])
+        self.operation_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.operation_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.operation_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.operation_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.operation_table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.operation_table, 1)
+        layout.addWidget(_mes_action_heading("選択した工程の操作"))
+        step_actions = QHBoxLayout()
+        add_step_btn = _mes_action_button(QPushButton("＋ 選択した製作指示に工程を登録"), "primary")
+        add_step_btn.clicked.connect(self.add_operation)
+        change_state_btn = _mes_action_button(QPushButton("工程状態を変更"))
+        change_state_btn.clicked.connect(self.change_operation_state)
+        step_actions.addWidget(add_step_btn)
+        step_actions.addWidget(change_state_btn)
+        # 第12段階: 工程一覧には重要な累計だけを表示し、操作は工程別ダイアログへ集約。
+        detail_btn = _mes_action_button(QPushButton("選択工程の実績管理…"), "primary")
+        detail_btn.clicked.connect(self.open_operation_details)
+        step_actions.addWidget(detail_btn)
+        step_actions.addStretch(1)
+        layout.addLayout(step_actions)
+
+        self.operation_detail_dialog = QDialog(self)
+        self.operation_detail_dialog.setWindowTitle("工程実績管理")
+        self.operation_detail_dialog.resize(850, 560)
+        detail_layout = QVBoxLayout(self.operation_detail_dialog)
+        self.detail_operation_label = QLabel("工程を選択してください")
+        detail_layout.addWidget(self.detail_operation_label)
+        self.quantity_summary = QLabel("工程を選択してください")
+        self.quantity_summary.setWordWrap(True)
+        detail_layout.addWidget(self.quantity_summary)
+        self.detail_tabs = QTabWidget(self.operation_detail_dialog)
+        detail_layout.addWidget(self.detail_tabs, 1)
+
+        quantity_page = QWidget()
+        quantity_layout = QVBoxLayout(quantity_page)
+        quantity_layout.addWidget(QLabel("数量実績（実績日・処理数・良品数・不良数）"))
+        self.quantity_table = QTableWidget(0, 4)
+        self.quantity_table.setHorizontalHeaderLabels(["実績日", "処理数", "良品数", "不良数"])
+        self.quantity_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.quantity_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.quantity_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.quantity_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        quantity_layout.addWidget(self.quantity_table, 1)
+        quantity_actions = QHBoxLayout()
+        for title, callback in (
+            ("数量実績を登録", self.add_quantity_record),
+            ("選択実績を修正", self.edit_quantity_record),
+            ("選択実績を削除", self.delete_quantity_record),
+        ):
+            button = _mes_action_button(QPushButton(title),
+                "danger" if "削除" in title else "primary" if "登録" in title else "normal")
+            button.clicked.connect(callback)
+            quantity_actions.addWidget(button)
+        quantity_layout.addLayout(quantity_actions)
+        self.detail_tabs.addTab(quantity_page, "数量実績")
+
+        handoff_page = QWidget()
+        handoff_layout = QVBoxLayout(handoff_page)
+        handoff_layout.addWidget(QLabel("工程間引渡実績（製作指示の最終納品とは別）"))
+        self.handoff_table = QTableWidget(0, 2)
+        self.handoff_table.setHorizontalHeaderLabels(["引渡日", "引渡数量"])
+        self.handoff_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.handoff_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.handoff_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.handoff_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        handoff_layout.addWidget(self.handoff_table, 1)
+        handoff_actions = QHBoxLayout()
+        for title, callback in (
+            ("次工程へ引渡を登録", self.add_handoff_record),
+            ("選択引渡を修正", self.edit_handoff_record),
+            ("選択引渡を削除", self.delete_handoff_record),
+        ):
+            button = _mes_action_button(QPushButton(title),
+                "danger" if "削除" in title else "primary" if "登録" in title else "normal")
+            button.clicked.connect(callback)
+            handoff_actions.addWidget(button)
+        handoff_layout.addLayout(handoff_actions)
+        self.detail_tabs.addTab(handoff_page, "工程間引渡")
+        dialog_actions = QDialogButtonBox(QDialogButtonBox.Close)
+        dialog_actions.rejected.connect(self.operation_detail_dialog.reject)
+        detail_layout.addWidget(dialog_actions)
+        layout.addWidget(_mes_action_heading("製作指示の納品・引渡"))
+        delivery_note = QLabel("製作指示の成果物を引き渡す実績です（社外加工先からの受入とは別）")
+        delivery_note.setStyleSheet("font-size:11px;")
+        layout.addWidget(delivery_note)
+        self.delivery_summary_label = QLabel("製作指示を選択してください")
+        layout.addWidget(self.delivery_summary_label)
+        delivery_actions = QHBoxLayout()
+        add_delivery_btn = _mes_action_button(QPushButton("＋ 納品実績を登録"), "primary")
+        add_delivery_btn.clicked.connect(self.add_delivery_record)
+        delivery_actions.addWidget(add_delivery_btn)
+        edit_delivery_btn = _mes_action_button(QPushButton("選択した納品実績を修正"))
+        edit_delivery_btn.clicked.connect(self.edit_delivery_record)
+        delivery_actions.addWidget(edit_delivery_btn)
+        delete_delivery_btn = _mes_action_button(QPushButton("選択した納品実績を削除"), "danger")
+        delete_delivery_btn.clicked.connect(self.delete_delivery_record)
+        delivery_actions.addWidget(delete_delivery_btn)
+        delivery_actions.addStretch(1)
+        layout.addLayout(delivery_actions)
+        self.delivery_table = QTableWidget(0, 2)
+        self.delivery_table.setHorizontalHeaderLabels(["納品日", "納品数量"])
+        self.delivery_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.delivery_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.delivery_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.delivery_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        layout.addWidget(self.delivery_table, 1)
+        self.operation_table.itemSelectionChanged.connect(self.refresh_quantities)
+        self.refresh()
+
+    def open_operation_details(self):
+        """選択工程に紐づく数量・引渡の実績操作を、専用画面で完結させる。"""
+        step_id = self.selected_operation_id()
+        if step_id is None:
+            QMessageBox.warning(self, "工程実績管理", "工程を選択してください")
+            return
+        current_row = self.operation_table.currentRow()
+        order_row = self.table.currentRow()
+        order_no = self.table.item(order_row, 0).text() if order_row >= 0 and self.table.item(order_row, 0) else ""
+        step_no = self.operation_table.item(current_row, 0).text() if current_row >= 0 else ""
+        step_name = self.operation_table.item(current_row, 1).text() if current_row >= 0 else ""
+        self.detail_operation_label.setText(f"製作指示：{order_no}　／　工程：{step_no} {step_name}")
+        self.refresh_quantities()
+        self.detail_tabs.setCurrentIndex(0)
+        self.operation_detail_dialog.exec()
+        self.refresh_operations()
+
+    def expand_selected_route(self):
+        """手配用マスタを明示選択してMES工程へ展開（自動一括登録は行わない）。"""
+        order_id = self.selected_order_id()
+        if order_id is None:
+            QMessageBox.warning(self, "工程展開", "製作指示を選択してください")
+            return
+        row = self.db.conn.execute(
+            'SELECT part_no,required_date FROM mes_work_orders WHERE id=?', (order_id,)).fetchone()
+        masters = list_matching_masters(self.db.conn, row[0])
+        if not masters:
+            QMessageBox.warning(self, "工程展開", "この品番に一致する工程マスタがありません")
+            return
+        labels = [f"{master[2]}（マスタID {master[0]}）" for master in masters]
+        selected, ok = QInputDialog.getItem(self, "工程マスタを選択", "展開する工程マスタ", labels, 0, False)
+        if not ok:
+            return
+        master_id = masters[labels.index(selected)][0]
+        try:
+            plan = preview_route(self.db.conn, order_id, master_id)
+        except MesRoutePlanningError as exc:
+            QMessageBox.warning(self, "工程展開できません", str(exc))
+            return
+        lines = [f"{r[0]}：{r[1]}／{r[2]} {r[3]}　{r[5]} ～ {r[6]}（LT {r[4]}暦日）"
+                 for r in plan]
+        confirmation = ("次の工程・予定日を登録しますか？\n"
+                        "※簡易逆算：暦日／工程間余裕なし／設備負荷なし。"
+                        "社内担当は展開後に実際の担当部署を確認してください。\n\n"
+                        + "\n".join(lines))
+        if QMessageBox.question(self, "工程展開の確認", confirmation,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            expand_route(self.db.conn, order_id, master_id)
+        except (MesRoutePlanningError, sqlite3.IntegrityError) as exc:
+            QMessageBox.warning(self, "工程展開失敗", str(exc))
+            return
+        self.on_change()
+        QMessageBox.information(self, "工程展開", f"{len(plan)}工程を展開しました")
+
+    def selected_order_id(self):
+        items = self.table.selectedItems()
+        return items[0].data(Qt.UserRole) if items else None
+
+    def selected_operation_id(self):
+        items = self.operation_table.selectedItems()
+        return items[0].data(Qt.UserRole) if items else None
+
+    def add_order(self):
+        order_no, ok = QInputDialog.getText(self, "製作指示登録", "製作指示番号（例：M-001）")
+        if not ok: return
+        part_no, ok = QInputDialog.getText(self, "製作指示登録", "品番")
+        if not ok: return
+        quantity, ok = QInputDialog.getInt(self, "製作指示登録", "指示数量", 1, 1, 999999999, 1)
+        if not ok: return
+        required_date, ok = QInputDialog.getText(self, "製作指示登録", "必要日（YYYY-MM-DD、省略可）")
+        if not ok: return
+        route_code, ok = QInputDialog.getText(self, "製作指示登録", "工程ルートID（省略可）")
+        if not ok: return
+        try:
+            register_work_order(self.db.conn, order_no, part_no, quantity, required_date, route_code)
+        except WorkOrderError as exc:
+            QMessageBox.warning(self, "製作指示登録", str(exc))
+            return
+        self.on_change()
+        QMessageBox.information(self, "製作指示登録", "製作指示を登録しました")
+
+    def refresh(self):
+        selected = self.selected_order_id()
+        rows = list_work_orders(self.db.conn)
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(rows))
+        selected_row = None
+        for i, row in enumerate(rows):
+            for j, value in enumerate((row[1], row[2], row[3], row[4] or "", row[5], row[6])):
+                cell = QTableWidgetItem(str(value))
+                cell.setData(Qt.UserRole, row[0])
+                self.table.setItem(i, j, cell)
+            if row[0] == selected:
+                selected_row = i
+        if selected_row is not None:
+            self.table.selectRow(selected_row)
+        elif rows:
+            self.table.selectRow(0)
+        self.table.blockSignals(False)
+        self.refresh_operations()
+
+    def refresh_operations(self):
+        order_id = self.selected_order_id()
+        previous_step_id = self.selected_operation_id()
+        self.operation_table.blockSignals(True)
+        self.operation_table.setRowCount(0)
+        self.quantity_table.setRowCount(0)
+        self.quantity_summary.setText("工程を選択してください")
+        if order_id is None:
+            self.operation_table.blockSignals(False)
+            self.refresh_deliveries()
+            return
+        selected_row = None
+        for i, step in enumerate(list_order_operations(self.db.conn, order_id)):
+            self.operation_table.insertRow(i)
+            ready = order_operation_can_start(self.db.conn, step[0])
+            ready_label = ("可能" if ready else "不可") if step[6] == "未着手" else "－"
+            processed, good, defective = quantity_totals(self.db.conn, step[0])
+            planned = self.db.conn.execute('SELECT planned_quantity FROM mes_work_orders WHERE id=?', (order_id,)).fetchone()[0]
+            visible_state = operation_display_state(self.db.conn, step[0], step[6], planned)
+            dates = self.db.conn.execute(
+                'SELECT planned_start_date, planned_finish_date FROM mes_work_order_operations WHERE id=?',
+                (step[0],)).fetchone()
+            values = (str(step[2]), step[3], step[4], step[5], visible_state,
+                      ready_label, step[7] or "", dates[0] or "", dates[1] or "",
+                      str(processed), str(good), str(defective), str(handoff_total(self.db.conn, step[0])))
+            for j, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.UserRole, step[0])
+                if j >= 9:
+                    cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.operation_table.setItem(i, j, cell)
+            if step[0] == previous_step_id:
+                selected_row = i
+        if self.operation_table.rowCount() > 0:
+            self.operation_table.selectRow(selected_row if selected_row is not None else 0)
+        self.operation_table.blockSignals(False)
+        self.refresh_quantities()
+        self.refresh_deliveries()
+
+    def refresh_quantities(self):
+        step_id = self.selected_operation_id()
+        self.quantity_table.setRowCount(0)
+        self.handoff_table.setRowCount(0)
+        if step_id is None:
+            self.quantity_summary.setText("工程を選択してください")
+            return
+        total = quantity_totals(self.db.conn, step_id)
+        remaining = available_input_quantity(self.db.conn, step_id)
+        order_id = self.selected_order_id()
+        conflicts = list_quantity_inconsistencies(self.db.conn, order_id) if order_id is not None else []
+        warning = (f"  【過去データの工程間数量矛盾：{len(conflicts)}件。自動修正なし】"
+                   if conflicts else "")
+        self.quantity_summary.setText(
+            f"累計：処理 {total[0]} 個／良品 {total[1]} 個／不良 {total[2]} 個"
+            f"／今回追加できる処理数 {max(0, remaining)} 個"
+            f"／次工程へ引渡済 {handoff_total(self.db.conn, step_id)} 個"
+            f"／前工程から受領済 {received_total(self.db.conn, step_id)} 個"
+            "  ※不良数は補充必要数ではありません" + warning)
+        for i, record in enumerate(list_quantity_records(self.db.conn, step_id)):
+            self.quantity_table.insertRow(i)
+            for j, value in enumerate(record[2:6]):
+                cell = QTableWidgetItem(str(value))
+                cell.setData(Qt.UserRole, record[0])
+                self.quantity_table.setItem(i, j, cell)
+        for i, record in enumerate(list_handoffs(self.db.conn, step_id)):
+            self.handoff_table.insertRow(i)
+            for j, value in enumerate((record[1], str(record[2]))):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.UserRole, record[0])
+                self.handoff_table.setItem(i, j, cell)
+
+    def refresh_deliveries(self):
+        order_id = self.selected_order_id()
+        self.delivery_table.setRowCount(0)
+        if order_id is None:
+            self.delivery_summary_label.setText("製作指示を選択してください")
+            return
+        summary = delivery_summary(self.db.conn, order_id)
+        self.delivery_summary_label.setText(
+            f"納品状態：{summary['status']}　指示 {summary['planned']} 個／"
+            f"最終工程良品 {summary['final_good']} 個／納品済 {summary['delivered']} 個／"
+            f"納品残 {summary['remaining']} 個　※不良実績延べ {summary['defective_events']} 個")
+        for i, record in enumerate(list_deliveries(self.db.conn, order_id)):
+            self.delivery_table.insertRow(i)
+            for j, value in enumerate((record[1], str(record[2]))):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.UserRole, record[0])
+                self.delivery_table.setItem(i, j, item)
+
+    def add_delivery_record(self):
+        order_id = self.selected_order_id()
+        if order_id is None:
+            QMessageBox.warning(self, "納品実績", "製作指示を選択してください")
+            return
+        day, ok = QInputDialog.getText(self, "納品実績", "納品日（YYYY-MM-DD）", text=date.today().isoformat())
+        if not ok: return
+        qty, ok = QInputDialog.getInt(self, "納品実績", "今回の納品数量", 1, 1, 999999999, 1)
+        if not ok: return
+        if QMessageBox.question(self, "納品実績の確認",
+                f"{day} に {qty} 個を納品・引渡した記録を追加します。登録しますか？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            register_delivery(self.db.conn, order_id, day, qty)
+        except WorkOrderDeliveryError as exc:
+            QMessageBox.warning(self, "納品実績", str(exc))
+            return
+        self.refresh_deliveries()
+
+    def selected_delivery_record(self):
+        order_id = self.selected_order_id()
+        selected = self.delivery_table.selectedItems()
+        if order_id is None or not selected:
+            return None
+        record_id = selected[0].data(Qt.UserRole)
+        return next((r for r in list_deliveries(self.db.conn, order_id) if r[0] == record_id), None)
+
+    def edit_delivery_record(self):
+        old = self.selected_delivery_record()
+        if old is None:
+            QMessageBox.warning(self, "納品実績の修正", "修正する納品実績行を選択してください")
+            return
+        day, ok = QInputDialog.getText(self, "納品実績の修正", "納品日（YYYY-MM-DD）", text=old[1])
+        if not ok: return
+        qty, ok = QInputDialog.getInt(self, "納品実績の修正", "納品数量", old[2], 1, 999999999, 1)
+        if not ok: return
+        if QMessageBox.question(self, "納品実績の修正確認",
+                f"変更前：{old[1]} {old[2]}個\n変更後：{day} {qty}個\n"
+                "変更履歴を保存して修正しますか？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            changed = update_delivery(self.db.conn, old[0], day, qty)
+        except WorkOrderDeliveryError as exc:
+            QMessageBox.warning(self, "納品実績の修正", str(exc))
+            return
+        self.refresh_deliveries()
+        if changed:
+            QMessageBox.information(self, "納品実績の修正", "修正しました。変更履歴を保存しています")
+
+    def delete_delivery_record(self):
+        old = self.selected_delivery_record()
+        if old is None:
+            QMessageBox.warning(self, "納品実績の削除", "削除する納品実績行を選択してください")
+            return
+        if QMessageBox.question(self, "納品実績の削除確認",
+                f"納品日：{old[1]}\n納品数量：{old[2]}個\n\n"
+                "この実績を集計対象から除外しますか？原票と削除履歴は保存します。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            delete_delivery(self.db.conn, old[0])
+        except WorkOrderDeliveryError as exc:
+            QMessageBox.warning(self, "納品実績の削除", str(exc))
+            return
+        self.refresh_deliveries()
+        QMessageBox.information(self, "納品実績の削除", "実績を削除しました（履歴は保存）")
+
+    def edit_quantity_record(self):
+        selected = self.quantity_table.selectedItems()
+        if not selected:
+            QMessageBox.warning(self, "数量実績の修正", "修正する実績行を選択してください")
+            return
+        record_id = selected[0].data(Qt.UserRole)
+        old = next((r for r in list_quantity_records(self.db.conn, self.selected_operation_id())
+                    if r[0] == record_id), None)
+        if old is None:
+            QMessageBox.warning(self, "数量実績の修正", "対象の実績を取得できません")
+            return
+        day, ok = QInputDialog.getText(self, "数量実績の修正", "実績日（YYYY-MM-DD）", text=old[2])
+        if not ok: return
+        processed, ok = QInputDialog.getInt(self, "数量実績の修正", "処理数量", old[3], 1, 999999999, 1)
+        if not ok: return
+        good, ok = QInputDialog.getInt(self, "数量実績の修正", "良品数量", min(old[4], processed), 0, processed, 1)
+        if not ok: return
+        defective = processed - good
+        if QMessageBox.question(self, "数量実績の修正確認",
+                f"変更前：{old[2]} 処理{old[3]}／良品{old[4]}／不良{old[5]}\n"
+                f"変更後：{day} 処理{processed}／良品{good}／不良{defective}\n"
+                "変更履歴を保存して修正しますか？") != QMessageBox.Yes:
+            return
+        try:
+            changed = update_quantity_record(self.db.conn, record_id, day, processed, good, defective)
+        except WorkOrderQuantityError as exc:
+            QMessageBox.warning(self, "数量実績の修正", str(exc))
+            return
+        self.refresh_operations()
+        if changed:
+            QMessageBox.information(self, "数量実績の修正", "実績を修正しました。訂正前の値は履歴に保存されています")
+
+    def delete_quantity_record(self):
+        selected = self.quantity_table.selectedItems()
+        if not selected:
+            QMessageBox.warning(self, "数量実績の削除", "削除する実績行を選択してください")
+            return
+        record_id = selected[0].data(Qt.UserRole)
+        op_id = self.selected_operation_id()
+        old = next((r for r in list_quantity_records(self.db.conn, op_id)
+                    if r[0] == record_id), None)
+        if old is None:
+            QMessageBox.warning(self, "数量実績の削除", "対象の実績を取得できません")
+            return
+        confirmation = QMessageBox.question(
+            self, "数量実績の削除確認",
+            f"次の数量実績を削除しますか？\n"
+            f"実績日：{old[2]}\n処理：{old[3]}個／良品：{old[4]}個／不良：{old[5]}個\n\n"
+            "削除後は集計から除外されます。原票と削除履歴は保存されます。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if confirmation != QMessageBox.Yes:
+            return
+        try:
+            delete_quantity_record(self.db.conn, record_id)
+        except WorkOrderQuantityError as exc:
+            QMessageBox.warning(self, "数量実績の削除", str(exc))
+            return
+        self.refresh_operations()
+        QMessageBox.information(self, "数量実績の削除", "実績を削除しました。原票と削除履歴は保存されています")
+
+    def add_quantity_record(self):
+        step_id = self.selected_operation_id()
+        if step_id is None:
+            QMessageBox.warning(self, "数量実績", "工程を選択してください")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("数量実績・工程間引渡の一体登録")
+        form = QFormLayout(dialog)
+        day_edit = QDateEdit(QDate.currentDate())
+        day_edit.setCalendarPopup(True)
+        day_edit.setDisplayFormat("yyyy-MM-dd")
+        form.addRow("実績日", day_edit)
+        limit = max(0, available_input_quantity(self.db.conn, step_id))
+        processed_input = QSpinBox()
+        processed_input.setRange(1, max(1, limit))
+        good_input = QSpinBox()
+        good_input.setRange(0, max(1, limit))
+        good_input.setValue(1)
+        processed_input.valueChanged.connect(lambda qty: (good_input.setMaximum(qty), good_input.setValue(min(good_input.value(), qty))))
+        form.addRow("今回の処理数量", processed_input)
+        form.addRow("今回の良品数量", good_input)
+        bad_label = QLabel("0 個")
+        form.addRow("今回の不良数量", bad_label)
+        def update_bad():
+            bad_label.setText(f"{processed_input.value()-good_input.value()} 個")
+        processed_input.valueChanged.connect(update_bad)
+        good_input.valueChanged.connect(update_bad)
+        nxt = next_operation(self.db.conn, step_id)
+        handoff_check = None
+        handoff_input = None
+        if nxt:
+            prior_good = quantity_totals(self.db.conn, step_id)[1] - handoff_total(self.db.conn, step_id)
+            handoff_check = QCheckBox("今回の登録と同時に次工程へ引き渡す")
+            handoff_input = QSpinBox()
+            handoff_input.setRange(1, max(1, prior_good + good_input.value()))
+            handoff_input.setEnabled(False)
+            handoff_check.toggled.connect(handoff_input.setEnabled)
+            good_input.valueChanged.connect(lambda qty: handoff_input.setMaximum(max(1, prior_good + qty)))
+            form.addRow(handoff_check)
+            form.addRow("今回の引渡数量", handoff_input)
+            form.addRow(QLabel("※完成と引渡は別の実績です。引渡しない場合はチェックを外します。"))
+        else:
+            form.addRow(QLabel("※最終工程の成果物引渡は、納品実績から登録してください。"))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        day = day_edit.date().toString("yyyy-MM-dd")
+        processed = processed_input.value()
+        good = good_input.value()
+        defective = processed - good
+        handing = handoff_input.value() if handoff_check is not None and handoff_check.isChecked() else 0
+        msg = f"処理{processed}個／良品{good}個／不良{defective}個"
+        if handing:
+            msg += f"\n次工程へ同時引渡：{handing}個"
+        if QMessageBox.question(self, "数量実績の確認", msg + "\n登録しますか？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            register_quantity_record(self.db.conn, step_id, day, processed, good, defective, handing)
+        except (WorkOrderQuantityError, WorkOrderHandoffError) as exc:
+            QMessageBox.warning(self, "数量実績", str(exc))
+            return
+        self.refresh_operations()
+
+    def selected_handoff_record(self):
+        step_id = self.selected_operation_id()
+        items = self.handoff_table.selectedItems()
+        if step_id is None or not items:
+            return None
+        record_id = items[0].data(Qt.UserRole)
+        return next((r for r in list_handoffs(self.db.conn, step_id) if r[0] == record_id), None)
+
+    def edit_handoff_record(self):
+        old = self.selected_handoff_record()
+        if old is None:
+            QMessageBox.warning(self, "工程間引渡の修正", "修正する引渡実績行を選択してください")
+            return
+        day, ok = QInputDialog.getText(self, "工程間引渡の修正", "引渡日（YYYY-MM-DD）", text=old[1])
+        if not ok: return
+        qty, ok = QInputDialog.getInt(self, "工程間引渡の修正", "引渡数量", old[2], 1, 999999999, 1)
+        if not ok: return
+        if QMessageBox.question(self, "工程間引渡の修正確認",
+                f"変更前：{old[1]} {old[2]}個\n変更後：{day} {qty}個\n変更履歴を残して修正しますか？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            update_handoff(self.db.conn, old[0], day, qty)
+        except WorkOrderHandoffError as exc:
+            QMessageBox.warning(self, "工程間引渡の修正", str(exc))
+            return
+        self.refresh_operations()
+
+    def delete_handoff_record(self):
+        old = self.selected_handoff_record()
+        if old is None:
+            QMessageBox.warning(self, "工程間引渡の削除", "削除する引渡実績行を選択してください")
+            return
+        if QMessageBox.question(self, "工程間引渡の削除確認",
+                f"引渡日：{old[1]}\n引渡数量：{old[2]}個\n\n"
+                "集計から除外しますか？原票と削除履歴は保存します。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            delete_handoff(self.db.conn, old[0])
+        except WorkOrderHandoffError as exc:
+            QMessageBox.warning(self, "工程間引渡の削除", str(exc))
+            return
+        self.refresh_operations()
+
+    def add_handoff_record(self):
+        step_id = self.selected_operation_id()
+        if step_id is None:
+            QMessageBox.warning(self, "工程間引渡", "工程を選択してください")
+            return
+        day, ok = QInputDialog.getText(self, "工程間引渡", "引渡日（YYYY-MM-DD）", text=date.today().isoformat())
+        if not ok: return
+        qty, ok = QInputDialog.getInt(self, "工程間引渡", "今回の引渡数量", 1, 1, 999999999, 1)
+        if not ok: return
+        if QMessageBox.question(self, "工程間引渡の確認",
+                f"{day} に次工程へ {qty} 個を引き渡した実績を登録します。\n"
+                "最終納品とは別です。修正・削除履歴を保存します。登録しますか？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            register_handoff(self.db.conn, step_id, day, qty)
+        except WorkOrderHandoffError as exc:
+            QMessageBox.warning(self, "工程間引渡", str(exc))
+            return
+        self.refresh_operations()
+
+    def add_operation(self):
+        order_id = self.selected_order_id()
+        if order_id is None:
+            QMessageBox.warning(self, "工程管理", "製作指示を選択してください")
+            return
+        order, ok = QInputDialog.getInt(self, "工程登録", "工程順", 10, 0, 999999, 1)
+        if not ok: return
+        name, ok = QInputDialog.getText(self, "工程登録", "作業内容（加工・組立）")
+        if not ok: return
+        kind, ok = QInputDialog.getItem(self, "担当区分", "社内／社外", list(OWNERS), 0, False)
+        if not ok: return
+        owner, ok = QInputDialog.getText(self, "担当", "担当部署／発注先")
+        if not ok: return
+        try:
+            register_order_operation(self.db.conn, order_id, order, name, kind, owner)
+        except WorkOrderOperationError as exc:
+            QMessageBox.warning(self, "工程登録", str(exc)); return
+        self.on_change()
+
+    def change_operation_state(self):
+        step_id = self.selected_operation_id()
+        if step_id is None:
+            QMessageBox.warning(self, "工程管理", "工程を選択してください")
+            return
+        state, ok = QInputDialog.getItem(self, "工程状態", "作業状態（分納は工程間引渡実績から表示）", list(STATES), 0, False)
+        if not ok: return
+        completed_on = None
+        if state == "完了":
+            completed_on, ok = QInputDialog.getText(self, "工程完了日", "実績日（YYYY-MM-DD）", text=date.today().isoformat())
+            if not ok: return
+        try:
+            update_order_operation_state(self.db.conn, step_id, state, completed_on)
+        except WorkOrderOperationError as exc:
+            QMessageBox.warning(self, "工程状態", str(exc)); return
+        self.on_change()
+
+
+class ManufacturingWidget(QWidget):
+    """加工・組立実績の独立管理。手配ステータスは更新しない。"""
+    def __init__(self, db, on_change):
+        super().__init__()
+        self.db = db
+        self.on_change = on_change
+        layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.part_search = QLineEdit()
+        self.part_search.setPlaceholderText("選択した項目で検索（部分一致・空白区切りAND）")
+        self.part_search.setClearButtonEnabled(True)
+        self.part_search.setMinimumWidth(230)
+        self.part_search.textChanged.connect(self.filter_part_candidates)
+        self.search_field = QComboBox()
+        self.search_field.addItem("すべての項目", "all")
+        # 部品情報および実際の工程表にある項目から検索対象を選べる。
+        self._part_field_names = ("製番", "組立工程", "品番", "品名")
+        self._step_field_names = ("工程順", "作業内容", "担当区分", "担当部署／発注先", "工程状態", "着手可否", "完了日")
+        for field in self._part_field_names + self._step_field_names:
+            self.search_field.addItem(field, field)
+        self.search_field.currentIndexChanged.connect(self.filter_part_candidates)
+        self.include_completed = QCheckBox("完了品も表示")
+        self.include_completed.setChecked(True)  # 従来の表示候補を初期状態で維持
+        self.include_completed.toggled.connect(self.filter_part_candidates)
+        self.part_combo = QComboBox()
+        self.part_combo.setMinimumWidth(300)
+        self.part_combo.currentIndexChanged.connect(self.refresh_steps)
+        self._all_part_candidates = []
+        reload_btn = _mes_action_button(QPushButton("部品一覧を更新"))
+        reload_btn.clicked.connect(self.refresh)
+        top.addWidget(QLabel("検索対象")); top.addWidget(self.search_field)
+        top.addWidget(QLabel("キーワード")); top.addWidget(self.part_search, 1)
+        layout.addLayout(top)
+        part_row = QHBoxLayout()
+        part_row.addWidget(self.include_completed)
+        part_row.addWidget(QLabel("対象部品")); part_row.addWidget(self.part_combo, 2)
+        part_row.addWidget(reload_btn)
+        layout.addLayout(part_row)
+        note = QLabel("加工・組立の4状態は手配ステータス（未手配～出庫済）とは独立しています。"
+                      "前工程の完了後も、次工程は自動着手しません。")
+        note.setWordWrap(True); layout.addWidget(note)
+        self.step_table = QTableWidget(0, 7)
+        self.step_table.setHorizontalHeaderLabels(["工程順", "作業内容", "担当区分", "担当部署／発注先", "工程状態", "着手可否", "完了日"])
+        self.step_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.step_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.step_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.step_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.step_table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.step_table, 1)
+        layout.addWidget(_mes_action_heading("選択工程の操作"))
+        actions = QHBoxLayout()
+        add_btn = _mes_action_button(QPushButton("工程を登録"), "primary")
+        add_btn.clicked.connect(self.add_operation)
+        owner_btn = _mes_action_button(QPushButton("担当区分を設定"))
+        owner_btn.clicked.connect(self.edit_owner)
+        state_btn = _mes_action_button(QPushButton("工程状態を変更"), "primary")
+        state_btn.clicked.connect(self.edit_state)
+        for btn in (add_btn, owner_btn, state_btn): actions.addWidget(btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        self.flow_label = QLabel("")
+        self.flow_label.setWordWrap(True)
+        layout.addWidget(self.flow_label)
+        layout.addWidget(_mes_action_heading("検査・物流の操作"))
+        milestones = QHBoxLayout()
+        milestone_btn = _mes_action_button(QPushButton("次の検査・物流実績を登録"), "primary")
+        milestone_btn.clicked.connect(self.add_milestone)
+        milestones.addWidget(milestone_btn); milestones.addStretch(1)
+        layout.addLayout(milestones)
+        self.refresh()
+
+    def _part_id(self):
+        return self.part_combo.currentData()
+
+    def _selected_step_id(self):
+        items = self.step_table.selectedItems()
+        return items[0].data(Qt.UserRole) if items else None
+
+    def _error(self, exc):
+        QMessageBox.warning(self, "工程管理", str(exc))
+
+    @staticmethod
+    def _search_normalize(value):
+        return unicodedata.normalize("NFKC", str(value or "")).casefold()
+
+    def refresh(self):
+        """検索用データをキャッシュ。入力のたびにDBへ照会しない。"""
+        current = self._part_id()
+        rows = self.db.conn.execute("""SELECT p.id, o.production_no, o.assembly_process,
+                                             p.part_no, p.part_name
+                                      FROM parts p JOIN production_orders o ON o.id=p.production_order_id
+                                      ORDER BY o.production_no, o.assembly_process, p.part_no""").fetchall()
+        self._all_part_candidates = []
+        for r in rows:
+            part_id = r[0]
+            fields = dict(zip(self._part_field_names, (r[1], r[2], r[3], r[4])))
+            steps = list_steps(self.db.conn, part_id)
+            step_rows = []
+            for step in steps:
+                ready = can_start(self.db.conn, step[0]) if step[3] == "未着手" else False
+                step_rows.append(dict(zip(self._step_field_names, (
+                    str(step[1]), step[2], step[4] or "未設定", step[5] or "",
+                    step[3], ("可能" if ready else "不可") if step[3] == "未着手" else "－",
+                    step[6] or "",
+                ))))
+            self._all_part_candidates.append({
+                "id": part_id,
+                "label": f"{r[1]} / {r[2]} / {r[3]} {r[4]}",
+                "part": fields,
+                "steps": step_rows,
+                "completed": bool(steps) and all(step[3] == "完了" for step in steps),
+            })
+        self.filter_part_candidates(preferred_id=current)
+
+    def filter_part_candidates(self, *_args, preferred_id=None):
+        """部品候補だけを絞る。工程実績・DBの内容は変更しない。"""
+        tokens = [self._search_normalize(word) for word in self.part_search.text().split() if word]
+        field = self.search_field.currentData() or "all"
+        include_completed = self.include_completed.isChecked()
+        old_id = self._part_id() if preferred_id is None else preferred_id
+        candidates = []
+        for item in self._all_part_candidates:
+            if not include_completed and item["completed"]:
+                continue
+            if field in self._part_field_names:
+                values = [item["part"].get(field, "")]
+            elif field in self._step_field_names:
+                values = [row.get(field, "") for row in item["steps"]]
+            else:
+                values = list(item["part"].values())
+                for row in item["steps"]:
+                    values.extend(row.values())
+            content = self._search_normalize(" ".join(str(v) for v in values))
+            if all(token in content for token in tokens):
+                candidates.append(item)
+        self.part_combo.blockSignals(True)
+        self.part_combo.clear()
+        for item in candidates:
+            self.part_combo.addItem(item["label"], item["id"])
+        index = self.part_combo.findData(old_id) if old_id is not None else -1
+        if index >= 0:
+            self.part_combo.setCurrentIndex(index)
+        elif not tokens and include_completed and candidates:
+            # 全件表示なら従来どおり最初の部品を表示する。
+            self.part_combo.setCurrentIndex(0)
+        else:
+            # 条件変更により別部品を誤選択しない。
+            self.part_combo.setCurrentIndex(-1)
+        self.part_combo.blockSignals(False)
+        self.refresh_steps()
+
+    def refresh_steps(self, *_):
+        self.step_table.setRowCount(0)
+        part_id = self._part_id()
+        if part_id is None:
+            self.flow_label.setText("検索候補がありません。条件を変えるか、対象部品を選択してください。")
+            return
+        steps = list_steps(self.db.conn, part_id)
+        for i, step in enumerate(steps):
+            self.step_table.insertRow(i)
+            ready = can_start(self.db.conn, step[0])
+            start_label = ("可能" if ready else "不可") if step[3] == "未着手" else "－"
+            columns = [str(step[1]), step[2], step[4] or "未設定", step[5] or "",
+                       step[3], start_label, step[6] or ""]
+            for col, value in enumerate(columns):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.UserRole, step[0])
+                self.step_table.setItem(i, col, cell)
+        milestone = next_milestone(self.db.conn, part_id)
+        if not steps:
+            message = "加工・組立工程は未登録です。購入などの手配行は自動的に加工工程へ変換しません。"
+        elif milestone == "納品":
+            message = "最終工程は社外。完了済みのため納品実績を登録できます。検査は納品後に可能です。"
+        elif milestone == "検査合格":
+            message = "検査・検品に着手できます。検査合格は自動登録されません。"
+        elif milestone:
+            message = f"次に登録できる実績：{milestone}"
+        elif all(s[3] == '完了' for s in steps):
+            message = "検査・供給の全実績が完了しています。"
+        else:
+            message = "工程の完了条件を満たすと次の作業・検査が可能になります。"
+        self.flow_label.setText(message)
+
+    def add_operation(self):
+        part_id = self._part_id()
+        if part_id is None: return
+        order, ok = QInputDialog.getInt(self, "加工工程登録", "工程順", 10, 0, 999999, 1)
+        if not ok: return
+        name, ok = QInputDialog.getText(self, "加工工程登録", "作業内容（加工・組立）")
+        if not ok: return
+        kind, ok = QInputDialog.getItem(self, "担当区分", "社内／社外", list(OWNERS), 0, False)
+        if not ok: return
+        owner, ok = QInputDialog.getText(self, "担当", "担当部署／発注先")
+        if not ok: return
+        try:
+            add_step(self.db.conn, part_id, order, name, kind, owner)
+        except (FlowError, ValueError) as exc:
+            self._error(exc); return
+        self.on_change()
+
+    def edit_owner(self):
+        step_id = self._selected_step_id()
+        if step_id is None:
+            self._error("工程を選択してください"); return
+        kind, ok = QInputDialog.getItem(self, "担当区分", "社内／社外", list(OWNERS), 0, False)
+        if not ok: return
+        owner, ok = QInputDialog.getText(self, "担当", "担当部署／発注先")
+        if not ok: return
+        try:
+            assign_owner(self.db.conn, step_id, kind, owner)
+        except FlowError as exc:
+            self._error(exc); return
+        self.on_change()
+
+    def edit_state(self):
+        step_id = self._selected_step_id()
+        if step_id is None:
+            self._error("工程を選択してください"); return
+        state, ok = QInputDialog.getItem(self, "工程状態", "状態", list(STATES), 0, False)
+        if not ok: return
+        completed_on = None
+        if state == "完了":
+            completed_on, ok = QInputDialog.getText(self, "工程完了日", "実績日（YYYY-MM-DD）", text=date.today().isoformat())
+            if not ok: return
+        try:
+            set_step_state(self.db.conn, step_id, state, completed_on)
+        except FlowError as exc:
+            self._error(exc); return
+        self.on_change()
+
+    def add_milestone(self):
+        part_id = self._part_id()
+        if part_id is None: return
+        next_item = next_milestone(self.db.conn, part_id)
+        if next_item is None:
+            self._error("現在登録できる検査・物流実績はありません"); return
+        if QMessageBox.question(self, "実績登録の確認", f"『{next_item}』の完了実績を登録しますか？") != QMessageBox.Yes:
+            return
+        day, ok = QInputDialog.getText(self, "実績日", f"{next_item}の実績日（YYYY-MM-DD）", text=date.today().isoformat())
+        if not ok: return
+        try:
+            record_milestone(self.db.conn, part_id, next_item, day)
+        except FlowError as exc:
+            self._error(exc); return
+        self.on_change()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__(); self.db=Database(DB_PATH)
-        self.setWindowTitle("生産管理アプリ Ver.1.0α Phase 11"); self.resize(1480,900)
-        self.tabs=QTabWidget(); self.dashboard=DashboardWidget(self.db); self.progress_tree=ProgressTreeWidget(self.db,self.refresh_all); self.orders=OrdersWidget(self.db,self.refresh_all); self.bom=BomWidget(self.db,self.refresh_all); self.procurements=ProcurementsWidget(self.db,self.refresh_all); self.masters=MastersWidget(self.db,self.refresh_all)
-        self.tabs.addTab(self.dashboard,"ダッシュボード"); self.tabs.addTab(self.progress_tree,"進捗ツリー"); self.tabs.addTab(self.orders,"生産計画"); self.tabs.addTab(self.bom,"部品表"); self.tabs.addTab(self.procurements,"手配"); self.tabs.addTab(self.masters,"マスタ")
+        self.setWindowTitle(f"生産管理アプリ | {APP_NAME} v{APP_VERSION}"); self.resize(1480,900)
+        self.tabs=QTabWidget(); self.dashboard=DashboardWidget(self.db); self.progress_tree=ProgressTreeWidget(self.db,self.refresh_all); self.orders=OrdersWidget(self.db,self.refresh_all); self.bom=BomWidget(self.db,self.refresh_all); self.procurements=ProcurementsWidget(self.db,self.refresh_all); self.masters=MastersWidget(self.db,self.refresh_all); self.manufacturing=ManufacturingWidget(self.db,self.refresh_all); self.work_orders=WorkOrdersWidget(self.db,self.refresh_all)
+        self.tabs.addTab(self.dashboard, "ダッシュボード")
+        self.tabs.addTab(self.orders, "① 生産計画")
+        self.tabs.addTab(self.procurements, "② 手配")
+        self.tabs.addTab(self.progress_tree, "③ 進捗ツリー")
+        self.tabs.addTab(self.work_orders, "製作指示")
+        self.tabs.addTab(self.manufacturing, "加工実績")
+        self.tabs.addTab(self.bom, "部品表")
+        self.tabs.addTab(self.masters, "マスタ")
         self.setCentralWidget(self.tabs)
         self.dashboard.procurement_requested.connect(self.open_procurement_in_tree)
         self.dashboard.bottleneck_requested.connect(self.open_bottleneck_details)
         refresh_action=QAction("すべて更新",self); refresh_action.triggered.connect(self.refresh_all); self.menuBar().addAction(refresh_action)
         data_action=QAction("一括データ管理",self); data_action.triggered.connect(lambda: open_data_management(self, self.db, self.refresh_all, "orders")); self.menuBar().addAction(data_action)
         excel_action=QAction("Excel共有出力",self); excel_action.setShortcut("Ctrl+Shift+E"); excel_action.triggered.connect(lambda: export_excel_snapshot(self, self.db)); self.menuBar().addAction(excel_action)
+        appearance_menu = self.menuBar().addMenu("表示")
+        self.dark_mode_action = QAction("ダークモード", self)
+        self.dark_mode_action.setCheckable(True)
+        self.dark_mode_action.setChecked(self._dark_theme_enabled())
+        self.dark_mode_action.toggled.connect(self.set_dark_theme)
+        appearance_menu.addAction(self.dark_mode_action)
         self.setStatusBar(QStatusBar()); self.refresh_all()
+
+    @staticmethod
+    def _dark_theme_enabled() -> bool:
+        value = QSettings(THEME_ORGANIZATION, THEME_APPLICATION).value("ui/dark_mode", True)
+        return str(value).lower() in ("true", "1", "yes")
+
+    def set_dark_theme(self, enabled: bool) -> None:
+        _apply_mes_theme(QApplication.instance(), enabled)
+        QSettings(THEME_ORGANIZATION, THEME_APPLICATION).setValue("ui/dark_mode", enabled)
+        self.statusBar().showMessage("表示テーマ：" + ("ダーク" if enabled else "ライト"), 4000)
     def open_procurement_in_tree(self, procurement_id: int) -> None:
         """ダッシュボードの要対応行から該当手配工程を開く。"""
         if self.progress_tree.focus_procurement(procurement_id):
@@ -3689,13 +5761,14 @@ class MainWindow(QMainWindow):
             self.open_procurement_in_tree(dialog.selected_procurement_id)
 
     def refresh_all(self):
-        self.orders.refresh(); self.bom.refresh(); self.procurements.refresh(); self.masters.refresh(); self.dashboard.refresh(); self.progress_tree.refresh()
+        self.orders.refresh(); self.bom.refresh(); self.procurements.refresh(); self.work_orders.refresh(); self.manufacturing.refresh(); self.masters.refresh(); self.dashboard.refresh(); self.progress_tree.refresh()
         self.statusBar().showMessage(f"更新: {datetime.now().strftime('%Y/%m/%d %H:%M:%S')}  DB: {DB_PATH}",5000)
 
 
 def main():
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    initial_dark = MainWindow._dark_theme_enabled()
+    _apply_mes_theme(app, initial_dark)
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

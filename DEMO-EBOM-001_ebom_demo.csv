@@ -1,0 +1,5 @@
+﻿製番,組立工程,品番,品名,数量,図番,材質,備考
+DEMO-EBOM-001,No.1,P-100,軸受ハウジング,2,DWG-DEMO-100,A6061,EBOM試作出力・検証用
+DEMO-EBOM-001,No.1,P-200,取付プレート,4,DWG-DEMO-200,A5052,EBOM試作出力・検証用
+DEMO-EBOM-001,No.1,P-300,組立ユニット,1,DWG-DEMO-300,SUS304,EBOM試作出力・検証用
+DEMO-EBOM-001,No.1,P-500,冷却ポンプ,1,DWG-DEMO-500,ASSY,EBOM試作出力・検証用
