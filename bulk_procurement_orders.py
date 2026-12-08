@@ -3,7 +3,6 @@ from datetime import date
 import json
 from bulk_procurement_candidates import evaluate, minimum_quantity, selection_snapshot, unavailable_requirements
 from procurement_requirements import search_requirements, requirement_delivery_deadline
-from working_calendar import WorkingCalendar
 
 
 def ensure_bulk_orders(conn):
@@ -21,8 +20,73 @@ def ensure_bulk_orders(conn):
             production_no TEXT NOT NULL, assembly_process TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>0),
             delivery_deadline TEXT NOT NULL, PRIMARY KEY(bulk_order_id,part_id))''')
 
+        conn.execute("""CREATE TABLE IF NOT EXISTS bulk_procurement_cancellations (
+            bulk_order_id INTEGER PRIMARY KEY REFERENCES bulk_procurement_orders(id) ON DELETE RESTRICT,
+            reason TEXT NOT NULL CHECK(length(trim(reason))>0),
+            snapshot_json TEXT NOT NULL,
+            cancelled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
 
-def preview_registration(conn, rows, earliest_start, duration, draft_name=''):
+        conn.execute("""CREATE TABLE IF NOT EXISTS bulk_procurement_edits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bulk_order_id INTEGER NOT NULL REFERENCES bulk_procurement_orders(id) ON DELETE RESTRICT,
+            reason TEXT NOT NULL CHECK(length(trim(reason))>0),
+            before_json TEXT NOT NULL, after_json TEXT NOT NULL,
+            edited_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+
+
+def preview_cancellation(conn, oid):
+    """Snapshot the formal plan, not any independent execution facts."""
+    row = conn.execute('SELECT * FROM bulk_procurement_orders WHERE id=?', (oid,))
+    fields = [d[0] for d in row.description]
+    order = row.fetchone()
+    if order is None:
+        raise ValueError('まとめ手配が見つかりません。')
+    if conn.execute('SELECT 1 FROM bulk_procurement_cancellations WHERE bulk_order_id=?', (oid,)).fetchone():
+        raise ValueError('取消済みです。一覧を再確認してください。')
+    order = dict(zip(fields, order))
+    cur = conn.execute('SELECT * FROM bulk_procurement_demands WHERE bulk_order_id=? ORDER BY part_id', (oid,))
+    fields = [d[0] for d in cur.description]
+    demands = [dict(zip(fields, r)) for r in cur]
+    if not demands:
+        raise ValueError('有効な要求関連がありません。登録内容を確認してください。')
+    # Independent progress is preserved, not evidence that this bulk plan was executed.
+    independent = unavailable_requirements(conn, exclude_bulk_id=oid)
+    return dict(order=order, demands=demands,
+                remaining_restrictions={str(r['part_id']): independent[r['part_id']]
+                    for r in demands if r['part_id'] in independent})
+
+
+def cancel_bulk_order(conn, oid, reason, expected):
+    """Cancel only the consolidated supply PLAN; never cancel an actual purchase."""
+    reason = reason.strip()
+    if not reason:
+        raise ValueError('取消理由を入力してください。')
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        actual = preview_cancellation(conn, oid)
+        if actual != expected:
+            raise ValueError('確認後に登録内容または制限が変わりました。再確認してください。')
+        conn.execute('INSERT INTO bulk_procurement_cancellations(bulk_order_id,reason,snapshot_json) VALUES(?,?,?)',
+                     (oid, reason, json.dumps(actual, ensure_ascii=False)))
+        conn.execute('DELETE FROM bulk_procurement_demands WHERE bulk_order_id=?', (oid,))
+
+
+def list_cancelled_orders(conn):
+    return [tuple(r) for r in conn.execute("""SELECT o.id,o.order_no,o.part_no,o.quantity,
+        o.planned_start,o.planned_due,o.duration,o.draft_name,o.created_at,c.cancelled_at,c.reason
+        FROM bulk_procurement_orders o JOIN bulk_procurement_cancellations c ON c.bulk_order_id=o.id
+        ORDER BY c.cancelled_at DESC,o.id DESC""")]
+
+
+def cancellation_details(conn, oid):
+    row = conn.execute('SELECT snapshot_json FROM bulk_procurement_cancellations WHERE bulk_order_id=?', (oid,)).fetchone()
+    if row is None:
+        raise ValueError('取消履歴が見つかりません。')
+    return json.loads(row[0])
+
+
+def preview_registration(conn, rows, earliest_start, duration, draft_name='', *, exclude_bulk_id=None):
+    from working_calendar import WorkingCalendar
     if type(duration) is not int or not 1 <= duration <= 36500:
         raise ValueError('必要稼働日数を確認してください。')
     if not rows:
@@ -40,7 +104,7 @@ def preview_registration(conn, rows, earliest_start, duration, draft_name=''):
     if len({(r[8],r[9]) for r in rows}) != 1:
         raise ValueError('同一品番の図番・材質に不一致があります。')
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    blocked = unavailable_requirements(conn)
+    blocked = unavailable_requirements(conn, exclude_bulk_id=exclude_bulk_id)
     for r in rows:
         if r[0] in blocked:
             raise ValueError(f'{r[2]}：{blocked[r[0]]}')
@@ -80,7 +144,7 @@ def register_bulk_order(conn, rows, earliest_start, duration, draft_name, expect
 
 
 def list_bulk_orders(conn):
-    return [tuple(r) for r in conn.execute('''SELECT id,order_no,part_no,quantity,planned_start,planned_due,duration,draft_name,created_at FROM bulk_procurement_orders ORDER BY id DESC''')]
+    return [tuple(r) for r in conn.execute('''SELECT id,order_no,part_no,quantity,planned_start,planned_due,duration,draft_name,created_at FROM bulk_procurement_orders WHERE id NOT IN (SELECT bulk_order_id FROM bulk_procurement_cancellations) ORDER BY id DESC''')]
 
 
 def order_details(conn, oid):
@@ -106,3 +170,73 @@ def supply_list_rows(conn, parts):
         rows.append(dict(id=-oid, production_no=number, assembly_process='まとめ手配', part_no=part,
                          part_name=label[0] if label else '', quantity=qty))
     return sorted(rows,key=lambda r:(r['production_no'],r['assembly_process'],r['part_no'],r['id']))
+
+
+def edit_snapshot(conn, oid):
+    snapshot = preview_cancellation(conn, oid)
+    snapshot['revision'] = conn.execute('SELECT COALESCE(MAX(id),0) FROM bulk_procurement_edits WHERE bulk_order_id=?',(oid,)).fetchone()[0]
+    return snapshot
+
+
+def preview_edit(conn, oid, rows, earliest_start, duration, original):
+    before = edit_snapshot(conn, oid)
+    if before != original:
+        raise ValueError('編集中に元計画または保護条件が変わりました。画面を開き直してください。')
+    order = before['order']
+    if not rows or any(r[5] != order['part_no'] for r in rows):
+        raise ValueError('同一品番の要求を選択してください。品番変更は取消・新規登録で行います。')
+    plan = preview_registration(conn, rows, earliest_start, duration, order['draft_name'], exclude_bulk_id=oid)
+    return dict(before=before, plan=plan)
+
+
+def edit_bulk_order(conn, oid, rows, earliest_start, duration, reason, expected):
+    reason = reason.strip()
+    if not reason:
+        raise ValueError('編集理由を入力してください。')
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        actual = preview_edit(conn, oid, rows, earliest_start, duration, expected['before'])
+        if actual != expected:
+            raise ValueError('確認後に編集条件が変わりました。再確認してください。')
+        plan = actual['plan']
+        keys = ('quantity','earliest_start','planned_start','planned_due','duration','minimum_quantity')
+        conn.execute('UPDATE bulk_procurement_orders SET '+','.join(k+'=?' for k in keys)+',route_json=? WHERE id=?',
+                     (*(plan[k] for k in keys),json.dumps(plan['route'],ensure_ascii=False),oid))
+        conn.execute('DELETE FROM bulk_procurement_demands WHERE bulk_order_id=?',(oid,))
+        conn.executemany('INSERT INTO bulk_procurement_demands(bulk_order_id,part_id,production_no,assembly_process,quantity,delivery_deadline) VALUES(?,?,?,?,?,?)',[(oid,*r) for r in plan['demands']])
+        after = preview_cancellation(conn, oid)
+        conn.execute('INSERT INTO bulk_procurement_edits(bulk_order_id,reason,before_json,after_json) VALUES(?,?,?,?)',
+                     (oid,reason,json.dumps(actual['before'],ensure_ascii=False),json.dumps(after,ensure_ascii=False)))
+        return actual['before']['order']['order_no']
+
+
+def list_edits(conn):
+    return [tuple(r) for r in conn.execute('''SELECT e.id,o.order_no,e.edited_at,e.reason,e.before_json,e.after_json
+        FROM bulk_procurement_edits e JOIN bulk_procurement_orders o ON o.id=e.bulk_order_id ORDER BY e.id DESC''')]
+
+
+def released_requirement_history(conn, requirements):
+    """Read-only plan release history keyed by BOM identity, not part number alone.
+
+    requirements: iterable of (part_id, production_no, assembly_process, part_no).
+    No inference about actual orders, contracts or allocation.
+    """
+    wanted = set(requirements)
+    result = {}
+    def collect(snapshot, retained, kind, when, reason):
+        order = snapshot['order']
+        for demand in snapshot['demands']:
+            key = (demand['part_id'], demand['production_no'], demand['assembly_process'], order['part_no'])
+            if key in wanted and demand['part_id'] not in retained:
+                result.setdefault(key, []).append((when, order['order_no'], kind, demand['quantity'], reason))
+    for when, reason, raw in conn.execute('SELECT cancelled_at,reason,snapshot_json FROM bulk_procurement_cancellations'):
+        collect(json.loads(raw), set(), '計画取消', when, reason)
+    for when, reason, before, after in conn.execute('SELECT edited_at,reason,before_json,after_json FROM bulk_procurement_edits'):
+        collect(json.loads(before), {d['part_id'] for d in json.loads(after)['demands']}, '構成除外', when, reason)
+    for records in result.values():
+        records.sort(reverse=True)
+    return result
+
+
+def release_history_text(records):
+    return '\n'.join(f'{when} / {number} / {kind} / {qty}個 / {reason}' for when,number,kind,qty,reason in records)
