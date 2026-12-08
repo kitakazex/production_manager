@@ -27,12 +27,12 @@ def save_minimum(conn, part_no, value):
         conn.execute('INSERT INTO bulk_procurement_settings VALUES (?,?) ON CONFLICT(part_no) DO UPDATE SET minimum_quantity=excluded.minimum_quantity', (part_no,value))
 
 
-def unavailable_requirements(conn):
+def unavailable_requirements(conn, *, exclude_bulk_id=None):
     """Reasons for requirements that cannot be used in a new supply plan."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     blocked = {}
     if 'bulk_procurement_demands' in tables and 'bulk_procurement_orders' in tables:
-        for pid, number in conn.execute('SELECT d.part_id,o.order_no FROM bulk_procurement_demands d JOIN bulk_procurement_orders o ON o.id=d.bulk_order_id'):
+        for pid, number in conn.execute('SELECT d.part_id,o.order_no FROM bulk_procurement_demands d JOIN bulk_procurement_orders o ON o.id=d.bulk_order_id WHERE (? IS NULL OR o.id<>?)', (exclude_bulk_id,exclude_bulk_id)):
             blocked[pid] = f'まとめ手配登録済み：{number}'
     for (pid,) in conn.execute("""SELECT DISTINCT part_id FROM procurements WHERE
         status <> '未手配' OR COALESCE(issue_date,'')<>'' OR COALESCE(actual_received_date,'')<>''

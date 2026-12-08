@@ -1,5 +1,6 @@
 """Read-only preview and atomic, selected-part route expansion."""
 from datetime import datetime
+from procurement_conflicts import active_bulk_number, protection_reasons
 
 class ExpansionError(ValueError):
     pass
@@ -22,6 +23,9 @@ def _inspect(conn, part_id, force=False, master_id=None):
     old = _rows(conn, 'SELECT * FROM procurements WHERE part_id=? ORDER BY process_order,id', (part_id,))
     routes = [(m, _rows(conn, 'SELECT * FROM route_master_steps WHERE route_master_id=? ORDER BY process_order,id', (m['id'],))) for m in masters]
     result = dict(part_id=part_id, production_no=p['production_no'], assembly=p['assembly_process'], part_no=p['part_no'], part_name=p['part_name'], master='', steps=[], old=old, status='要確認', reason='', action=None, snapshot=(p, routes, old), force=force, master_id=master_id)
+    bulk = active_bulk_number(conn, part_id)
+    if force and bulk:
+        result.update(status='対象外', reason=f'まとめ手配 {bulk} の構成元：強制再展開不可。構成編集・計画取消を確認してください。'); return result
     if not routes:
         result.update(status='対象外', reason='品番工程マスタ未登録'); return result
     if len(routes) != 1:
@@ -43,6 +47,10 @@ def _inspect(conn, part_id, force=False, master_id=None):
         for table, label in [('mes_work_orders','同一品番のMES製作指示'), ('manufacturing_steps','加工工程情報'), ('part_flow_milestones','部品フロー情報')]:
             if related.get(table): warnings.append(label + 'あり（別テーブルに残存）')
         result['snapshot'] = (p, routes, old, related)
+        protected = sorted({label for r in old for label in protection_reasons(r)})
+        if protected or _has_execution(conn, part_id):
+            result.update(status="対象外", reason="進行済み情報を保護：" + "、".join(protected or ["加工・入出庫実績"]) + "。強制再展開不可。")
+            return result
         result.update(status='強制再展開', action='force', reason=f'既存{len(old)}工程を削除し再展開（計画日程・発注先・備考等も置換）' + ('／注意：' + '、'.join(warnings) if warnings else ''))
         return result
     # process_order is the existing unique slot within a part, not a master ID.

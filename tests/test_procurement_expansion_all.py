@@ -58,9 +58,9 @@ class MissingExpansionTests(unittest.TestCase):
     def test_force_warns_mes(self):
         c=self.c; c.executescript("CREATE TABLE mes_work_orders(part_no TEXT); INSERT INTO mes_work_orders VALUES('P');")
         r=preview_expansion(c,None,force=True)[0]; self.assertEqual(r['action'],'force'); self.assertIn('MES製作指示',r['reason']); apply_expansion(c,[r]); self.assertEqual(c.execute('SELECT * FROM mes_work_orders').fetchall(),[('P',)])
-    def test_force_warns_response(self):
+    def test_force_protects_response(self):
         c=self.c; c.execute('ALTER TABLE procurements ADD COLUMN response_due_date TEXT'); c.execute("UPDATE procurements SET response_due_date='2026-12-01',status='発注済',issue_date='2026-11-30' WHERE id=1"); c.commit()
-        r=preview_expansion(c,None,force=True)[0]; self.assertEqual(r['action'],'force'); self.assertIn('回答納期',r['reason']); apply_expansion(c,[r]); self.assertEqual(c.execute('SELECT DISTINCT status FROM procurements').fetchall(),[('未手配',)])
+        r=preview_expansion(c,None,force=True)[0]; self.assertIsNone(r['action']); self.assertIn('回答納期',r['reason']); self.assertEqual(c.execute('SELECT status FROM procurements WHERE id=1').fetchone()[0],'発注済')
     def test_single_scope_and_master_selection(self):
         c=self.c; c.execute("INSERT INTO route_masters VALUES(2,'P','other')"); c.execute("INSERT INTO route_master_steps VALUES(4,2,50,'加工','other','C','')"); c.commit()
         self.assertIsNone(preview_expansion(c,None,force=True,part_id=1)[0]['action'])
