@@ -4,6 +4,7 @@ Base table definitions mirror Fix22-D3; update alongside schema migrations.
 Each call creates an independent in-memory database with fictional rows.
 """
 import sqlite3
+from additional_procurement_schema import ensure_additional_procurement_schema
 from assembly_master_store import ensure_assembly_master_tables
 from assembly_plan_expansion import ensure_assembly_plan_links
 
@@ -97,6 +98,7 @@ def make_test_db(*, row_factory=None):
     try:
         conn.execute('PRAGMA foreign_keys=ON')
         conn.executescript(BASE_SCHEMA)
+        ensure_additional_procurement_schema(conn)
         ensure_assembly_master_tables(conn)
         ensure_assembly_plan_links(conn)
         conn.executescript("""

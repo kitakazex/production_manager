@@ -1,6 +1,6 @@
 """Read-only preview and atomic, selected-part route expansion."""
 from datetime import datetime
-from procurement_conflicts import active_bulk_number, protection_reasons
+from procurement_conflicts import active_bulk_number, protection_reasons, normal_procurement_filter
 
 class ExpansionError(ValueError):
     pass
@@ -20,7 +20,7 @@ def _inspect(conn, part_id, force=False, master_id=None):
     masters = _rows(conn, 'SELECT * FROM route_masters WHERE part_no=? ORDER BY id', (p['part_no'],))
     if master_id is not None:
         masters = [m for m in masters if m['id'] == master_id]
-    old = _rows(conn, 'SELECT * FROM procurements WHERE part_id=? ORDER BY process_order,id', (part_id,))
+    old = _rows(conn, 'SELECT * FROM procurements WHERE part_id=?' + normal_procurement_filter(conn) + ' ORDER BY process_order,id', (part_id,))
     routes = [(m, _rows(conn, 'SELECT * FROM route_master_steps WHERE route_master_id=? ORDER BY process_order,id', (m['id'],))) for m in masters]
     result = dict(part_id=part_id, production_no=p['production_no'], assembly=p['assembly_process'], part_no=p['part_no'], part_name=p['part_name'], master='', steps=[], old=old, status='要確認', reason='', action=None, snapshot=(p, routes, old), force=force, master_id=master_id)
     bulk = active_bulk_number(conn, part_id)
@@ -51,7 +51,7 @@ def _inspect(conn, part_id, force=False, master_id=None):
         if protected or _has_execution(conn, part_id):
             result.update(status="対象外", reason="進行済み情報を保護：" + "、".join(protected or ["加工・入出庫実績"]) + "。強制再展開不可。")
             return result
-        result.update(status='強制再展開', action='force', reason=f'既存{len(old)}工程を削除し再展開（計画日程・発注先・備考等も置換）' + ('／注意：' + '、'.join(warnings) if warnings else ''))
+        result.update(status='強制再展開', action='force', reason=f'通常手配の既存{len(old)}工程を削除し再展開（計画日程・発注先・備考等も置換）' + ('／注意：' + '、'.join(warnings) if warnings else ''))
         return result
     # process_order is the existing unique slot within a part, not a master ID.
     # Preserve the legacy empty placeholder exception; it is not a real route step.
@@ -115,7 +115,7 @@ def apply_expansion(conn, selected):
                     quoted = '"' + table.replace('"', '""') + '"'
                     if any(fk[2].lower() == 'procurements' for fk in conn.execute(f'PRAGMA foreign_key_list({quoted})')):
                         raise ExpansionError('手配工程への参照制約が存在するため、強制再展開を中止します。')
-                conn.execute('DELETE FROM procurements WHERE part_id=?', (current['part_id'],)); replaced += 1
+                conn.execute('DELETE FROM procurements WHERE part_id=?' + normal_procurement_filter(conn), (current['part_id'],)); replaced += 1
             now = datetime.now().isoformat(timespec='seconds')
             for s in current['steps']:
                 conn.execute("INSERT INTO procurements(part_id,process_order,procurement_type,processing_details,vendor,status,notes,created_at,updated_at) VALUES(?,?,?,?,?,'未手配',?,?,?)", (current['part_id'],s['process_order'],s['procurement_type'],s['processing_details'],s['vendor'],s['notes'],now,now)); added += 1

@@ -2,6 +2,7 @@
 No synthetic production, procurement or execution records are created.
 """
 import json
+from bulk_additional_procurement import list_bulk_additions
 
 
 def bulk_progress_view(conn):
@@ -14,7 +15,7 @@ def bulk_progress_view(conn):
         decoded = json.loads(route)
         orders[oid] = dict(id=oid, number=number, part=part, quantity=qty,
                            start=start, due=due, steps=decoded[2] if decoded else [],
-                           demands=[], name='')
+                           demands=[], name='', additions=list_bulk_additions(conn,oid))
     covered = {}
     for oid,pid,number,assembly,qty,due,name in conn.execute('''
         SELECT d.bulk_order_id,d.part_id,d.production_no,d.assembly_process,
@@ -30,3 +31,12 @@ def bulk_progress_view(conn):
             order['name'] = name
         covered[pid] = order
     return list(orders.values()), covered
+
+
+def filter_supply_focus(rows, bulk_orders, key):
+    """Resolve the signed supply-list key without relying on display labels."""
+    if key > 0:
+        return [row for row in rows if row["part_id"] == key], []
+    if key < 0:
+        return [], [order for order in bulk_orders if order["id"] == -key]
+    return [], []

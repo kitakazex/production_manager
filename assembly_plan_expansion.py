@@ -116,6 +116,14 @@ def preview_bulk_assembly(conn, number, force=False, assignments=None):
     ids = {m['id'] for m in masters}
     links = {r['production_order_id']: r['master_id'] for r in conn.execute('SELECT l.* FROM assembly_plan_master_links l JOIN production_orders p ON p.id=l.production_order_id WHERE p.production_no=?', (number,))}
     mapped = dict(links)
+    placeholder = [r for r in rows if not r['assembly_process']]
+    if placeholder:
+        r = placeholder[0]
+        if len(rows) != 1 or links or assignments or conn.execute('SELECT 1 FROM parts WHERE production_order_id=?',(r['id'],)).fetchone():
+            raise AssemblyExpansionError('未展開行に既存工程・部品表が存在します。個別確認してください。')
+        if any(r.get(k) for k in RESET_FIELDS + ('witness_date','shipping_date')):
+            raise AssemblyExpansionError('未展開行に工程日程が存在します。日程を整理してから展開してください。')
+        mapped[r['id']] = masters[0]['id']
     for r in rows:
         if r['id'] not in mapped:
             matches = [m['id'] for m in masters if r['assembly_process'] == format_assembly_master_id(m['id'])]
@@ -149,6 +157,8 @@ def apply_bulk_assembly(conn, plans, assignments_by_number=None):
             anchor = p['rows'][0]
             for rid, mid in p['mapped'].items():
                 if rid not in p['links']:
+                    if not next(r['assembly_process'] for r in p['rows'] if r['id']==rid):
+                        conn.execute('UPDATE production_orders SET assembly_process=?,updated_at=? WHERE id=?',(format_assembly_master_id(mid),now,rid))
                     conn.execute('INSERT INTO assembly_plan_master_links VALUES (?,?,?)', (rid,mid,now)); linked += 1
                 if p['force']:
                     conn.execute('UPDATE production_orders SET '+','.join(f'{k}=NULL' for k in RESET_FIELDS)+',updated_at=? WHERE id=?',(now,rid)); reset += 1

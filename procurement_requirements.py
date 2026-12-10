@@ -39,9 +39,9 @@ def load_requirement_schedules(conn, part_ids):
         batch = ids[offset:offset+500]
         placeholders = ','.join('?' for _ in batch)
         for row in conn.execute(f'''SELECT part_id, process_order, procurement_type,
-            processing_details, vendor, planned_start_date, due_date
+            processing_details, vendor, planned_start_date, due_date, is_additional, route_id, additional_quantity
             FROM procurements WHERE part_id IN ({placeholders})
-            ORDER BY part_id, process_order, id''', batch):
+            ORDER BY part_id, is_additional, route_id, process_order, id''', batch):
             schedules[row[0]].append(tuple(row[1:]))
     return schedules
 
@@ -70,6 +70,8 @@ def summarize_requirement_schedule(steps, target, calendar):
     Missing or invalid endpoints prevent a total. Gaps/overlaps are flagged,
     not silently repaired. The current calendar is a comparison basis, not historical provenance.
     """
+    # A BOM demand schedule describes its ordinary route, not parallel additional routes.
+    steps = [step for step in steps if len(step) < 7 or not step[6]]
     if not steps:
         return None, None, '工程未登録'
     parsed = []

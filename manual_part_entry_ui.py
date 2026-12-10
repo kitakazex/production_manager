@@ -38,13 +38,13 @@ class PasteTable(QTableWidget):
         super().keyPressEvent(event)
 
 
-def show_manual_part_entry(parent, db, initial_order_id=None, initial_prod=None):
+def show_manual_part_entry(parent, db, initial_order_id=None, initial_prod=None, *, on_additional=None):
     dlg = QDialog(parent)
-    dlg.setWindowTitle('部品手配の追加（新規部品要求）')
+    dlg.setWindowTitle('新規部品手配（新規部品要求）')
     dlg.resize(1000, 600)
     layout = QVBoxLayout(dlg)
     note = QLabel('新規の部品要求を登録します。既存部品・手配は更新しません。'
-                  '同じ明細への追加・補充・差し替えは後続機能で対応します。'
+                  '既存部品の追加手配は専用ボタンから登録できます。'
                   '工程は登録後に手配工程追加または品番工程マスタで展開してください。')
     note.setWordWrap(True); layout.addWidget(note)
     target = QComboBox(); target.addItem('製番・組立工程を選択', None)
@@ -89,6 +89,15 @@ def show_manual_part_entry(parent, db, initial_order_id=None, initial_prod=None)
             QMessageBox.information(dlg,'品番情報参照','未登録または複数候補のため補完しなかった行：'+', '.join(unresolved))
     lookup.clicked.connect(lookup_parts)
     for b in (add,delete,paste,lookup): bar.addWidget(b)
+    if on_additional is not None:
+        extra = QPushButton('既存部品の追加手配へ')
+        def open_additional():
+            oid = target.currentData()
+            if oid is None:
+                QMessageBox.information(dlg, '追加手配', '製番・組立工程を選択してください。'); return
+            on_additional(oid, dlg)
+        extra.clicked.connect(open_additional)
+        bar.addWidget(extra)
     bar.addStretch(); layout.addLayout(bar)
     result = []
     buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

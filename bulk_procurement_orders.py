@@ -1,5 +1,6 @@
 """Formal consolidated supply plans, distinct from demand and actual allocation."""
 from datetime import date
+from bulk_additional_procurement import ensure_bulk_additions, list_bulk_additions
 import json
 from bulk_procurement_candidates import evaluate, minimum_quantity, selection_snapshot, unavailable_requirements
 from procurement_requirements import search_requirements, requirement_delivery_deadline
@@ -33,6 +34,8 @@ def ensure_bulk_orders(conn):
             before_json TEXT NOT NULL, after_json TEXT NOT NULL,
             edited_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
 
+        ensure_bulk_additions(conn)
+
 
 def preview_cancellation(conn, oid):
     """Snapshot the formal plan, not any independent execution facts."""
@@ -63,9 +66,13 @@ def cancel_bulk_order(conn, oid, reason, expected):
         raise ValueError('取消理由を入力してください。')
     with conn:
         conn.execute('BEGIN IMMEDIATE')
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mes_work_order_sources'").fetchone() and conn.execute('SELECT 1 FROM mes_work_order_sources WHERE bulk_order_id=?', (oid,)).fetchone():
+            raise ValueError('製作指示発行済みのまとめ手配の構成変更・取消は未対応です。')
         actual = preview_cancellation(conn, oid)
         if actual != expected:
             raise ValueError('確認後に登録内容または制限が変わりました。再確認してください。')
+        if list_bulk_additions(conn, oid):
+            raise ValueError('追加手配が存在します。追加手配の取消機能が整うまでまとめ製番の取消はできません。')
         conn.execute('INSERT INTO bulk_procurement_cancellations(bulk_order_id,reason,snapshot_json) VALUES(?,?,?)',
                      (oid, reason, json.dumps(actual, ensure_ascii=False)))
         conn.execute('DELETE FROM bulk_procurement_demands WHERE bulk_order_id=?', (oid,))
@@ -163,12 +170,23 @@ def supply_list_rows(conn, parts):
     Negative IDs are display-only keys for consolidated orders, not part IDs.
     """
     covered = {r[0] for r in conn.execute('SELECT part_id FROM bulk_procurement_demands')}
-    rows = [dict(r) for r in parts if r['id'] not in covered]
+    from additional_procurement_view import additional_quantities
+    extras = additional_quantities(conn)
+    rows = []
+    for part in parts:
+        pid = part['id']
+        if pid in covered and pid not in extras:
+            continue
+        row = dict(part)
+        row['additional_quantity'] = extras.get(pid, 0)
+        row['bulk_covered'] = pid in covered
+        rows.append(row)
     for oid, number, part, qty, start, due, duration, name, created in list_bulk_orders(conn):
         label = conn.execute('''SELECT p.part_name FROM bulk_procurement_demands d JOIN parts p ON p.id=d.part_id
             WHERE d.bulk_order_id=? ORDER BY d.part_id LIMIT 1''',(oid,)).fetchone()
         rows.append(dict(id=-oid, production_no=number, assembly_process='まとめ手配', part_no=part,
-                         part_name=label[0] if label else '', quantity=qty))
+                         part_name=label[0] if label else '', quantity=qty,
+                         additional_quantity=sum(a['quantity'] for a in list_bulk_additions(conn,oid))))
     return sorted(rows,key=lambda r:(r['production_no'],r['assembly_process'],r['part_no'],r['id']))
 
 
@@ -195,6 +213,8 @@ def edit_bulk_order(conn, oid, rows, earliest_start, duration, reason, expected)
         raise ValueError('編集理由を入力してください。')
     with conn:
         conn.execute('BEGIN IMMEDIATE')
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mes_work_order_sources'").fetchone() and conn.execute('SELECT 1 FROM mes_work_order_sources WHERE bulk_order_id=?', (oid,)).fetchone():
+            raise ValueError('製作指示発行済みのまとめ手配の構成変更・取消は未対応です。')
         actual = preview_edit(conn, oid, rows, earliest_start, duration, expected['before'])
         if actual != expected:
             raise ValueError('確認後に編集条件が変わりました。再確認してください。')
