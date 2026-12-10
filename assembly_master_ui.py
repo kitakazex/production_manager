@@ -6,12 +6,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit,
     QSpinBox, QTextEdit, QDialog, QDialogButtonBox, QMessageBox,
-    QTableWidget, QTableWidgetItem, QPushButton, QHeaderView, QComboBox,
+    QTableWidget, QTableWidgetItem, QPushButton, QHeaderView, QComboBox, QFileDialog,
 )
 from assembly_master_store import (
     list_assembly_masters, save_assembly_master, delete_assembly_master,
     format_assembly_master_id, save_schedule_batch,
 )
+
+
+from assembly_master_import import HEADERS, KEYS, parse_rows, read_import_file, register_rows
 
 
 class AssemblyMasterDialog(QDialog):
@@ -97,7 +100,9 @@ class AssemblyMastersWidget(QWidget):
         edit = QPushButton('編集')
         delete = QPushButton('削除')
         batch = QPushButton('日程設定の一括編集')
-        for button, kind in ((add, 'primary'), (edit, 'normal'), (batch, 'normal'), (delete, 'danger')):
+        csv_import = QPushButton('CSV・XLSX取り込み')
+        paste_import = QPushButton('Excel貼り付け')
+        for button, kind in ((add, 'primary'), (edit, 'normal'), (batch, 'normal'), (csv_import, 'normal'), (paste_import, 'normal'), (delete, 'danger')):
             button.setMinimumHeight(34)
             button.setProperty('mesKind', kind)
             buttons.addWidget(button)
@@ -114,6 +119,8 @@ class AssemblyMastersWidget(QWidget):
         add.clicked.connect(self.add_item)
         edit.clicked.connect(self.edit_item)
         batch.clicked.connect(self.edit_schedule_batch)
+        csv_import.clicked.connect(self.import_csv)
+        paste_import.clicked.connect(self.import_paste)
         delete.clicked.connect(self.delete_item)
         self.table.doubleClicked.connect(lambda *_: self.edit_item())
 
@@ -158,6 +165,63 @@ class AssemblyMastersWidget(QWidget):
             QMessageBox.warning(self, '登録エラー', '組立工程マスタを保存できませんでした。\n' + str(exc))
             return
         self.on_change()
+
+    def import_csv(self):
+        path, _ = QFileDialog.getOpenFileName(self, '組立工程マスタファイルを選択', '', '表形式ファイル (*.csv *.xlsx)')
+        if path:
+            try:
+                self._preview_import(read_import_file(path))
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, '取り込みエラー', str(exc))
+            except Exception as exc:
+                QMessageBox.warning(self, '取り込みエラー', str(exc))
+
+    def import_paste(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle('組立工程マスタ：Excel貼り付け')
+        dlg.resize(850, 420)
+        layout = QVBoxLayout(dlg)
+        label = QLabel('Excelの見出し行を含む範囲をコピーして貼り付けてください。新規登録専用です。工程IDは空欄にしてください。\n必須：機種、標準工程順、工程名、標準組立LT（日）')
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        editor = QTextEdit()
+        editor.setAcceptRichText(False)
+        editor.setPlaceholderText('\t'.join(HEADERS))
+        layout.addWidget(editor)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        if dlg.exec() == QDialog.Accepted:
+            try:
+                self._preview_import(parse_rows(editor.toPlainText(), '\t'))
+            except Exception as exc:
+                QMessageBox.warning(self, '取り込みエラー', str(exc))
+
+    def _preview_import(self, rows):
+        dlg = QDialog(self)
+        dlg.setWindowTitle('組立工程マスタ：新規登録確認')
+        dlg.resize(1050, 480)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel(f'{len(rows)}工程を新規登録します。工程IDは自動採番。既存マスタ・生産計画は更新しません。'))
+        table = QTableWidget(len(rows), len(HEADERS))
+        table.setHorizontalHeaderLabels(list(HEADERS))
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        for i, row in enumerate(rows):
+            for j, key in enumerate(KEYS):
+                value = row[key]
+                table.setItem(i, j, QTableWidgetItem('未設定' if value is None else str(value)))
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText('新規登録')
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        if dlg.exec() == QDialog.Accepted:
+            ids = register_rows(self.db.conn, rows)
+            self.on_change()
+            QMessageBox.information(self, '登録結果', f'{len(ids)}工程を登録しました。')
 
     def edit_schedule_batch(self):
         item_id = self.selected_id()

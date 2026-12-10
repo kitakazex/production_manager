@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from contextlib import nullcontext
 import sqlite3
 from uuid import uuid4
 
@@ -55,7 +56,7 @@ def save_assembly_master(conn: sqlite3.Connection, *, series: str,
                          notes: str = '', item_id: int | None = None,
                          assembly_process: str | None = None,
                          collection_gap_days=_UNCHANGED, issue_lead_days=_UNCHANGED,
-                         assembly_gap_days=_UNCHANGED) -> int:
+                         assembly_gap_days=_UNCHANGED, _manage_transaction=True) -> int:
     series = series.strip()
     process_name = process_name.strip()
     if not series or not process_name:
@@ -76,7 +77,7 @@ def save_assembly_master(conn: sqlite3.Connection, *, series: str,
             conn.execute(f'UPDATE assembly_process_masters SET {assignments} WHERE id=?',
                          (*settings.values(), target_id))
     now = datetime.now().isoformat(timespec='seconds')
-    with conn:
+    with (conn if _manage_transaction else nullcontext()):
         if item_id is None:
             # 既存DBの旧列は残す。新規登録は一時識別子を使い、採番後にID表記へ統一する。
             stored_process = assembly_process or f'__auto__{uuid4().hex}'

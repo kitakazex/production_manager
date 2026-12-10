@@ -31,7 +31,7 @@ def check_individual_progress(conn, data, previous=None):
     """
     if previous is not None and 'part_id' in data and data['part_id'] != previous['part_id']:
         raise ProcurementConflict('既存の手配工程の対象部品は変更できません。対象部品を選択して新規工程を追加してください。')
-    check_progress_preserved(data, previous)
+    check_progress_preserved(data, previous, correction=definition_correction_allowed(conn, data, previous))
     previous = dict(previous) if previous is not None else {}
     merged = dict(previous, **data)
     part_id = merged['part_id']
@@ -56,7 +56,30 @@ def protection_reasons(row):
     return [labels[k] for k in EVIDENCE if _normalized(k, row.get(k)) != ('未手配' if k == 'status' else '')]
 
 
-def check_progress_preserved(data, previous):
+DEFINITION_FIELDS = ('procurement_type', 'processing_details', 'vendor')
+
+
+def definition_correction_allowed(conn, data, previous):
+    """Explicit, selected-step correction before execution is linked or received."""
+    if previous is None or data.get('_confirm_definition_correction') is not True:
+        return False
+    old = dict(previous)
+    if not protection_reasons(old) or not any(k in data and data[k] != old.get(k) for k in DEFINITION_FIELDS):
+        return False
+    if _normalized('status', old.get('status')) not in ('未手配', '発注済') or old.get('actual_received_date'):
+        raise ProcurementConflict('納入・入庫等の実績がある工程はこの訂正操作の対象外です。')
+    if any(_normalized(k, data.get(k, old.get(k))) != _normalized(k, old.get(k)) for k in EVIDENCE):
+        raise ProcurementConflict('区分・担当の訂正と進行記録の変更は同時に行えません。')
+    for table, sql, args in (
+        ('mes_work_order_sources', 'SELECT 1 FROM mes_work_order_sources WHERE part_id=? AND route_id=?', (old['part_id'], old.get('route_id', 0))),
+        ('mes_work_order_operation_sources', 'SELECT 1 FROM mes_work_order_operation_sources WHERE procurement_id=?', (old['id'],)),
+    ):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() and conn.execute(sql, args).fetchone():
+            raise ProcurementConflict('製作指示に接続済みの手配はこの訂正操作の対象外です。')
+    return True
+
+
+def check_progress_preserved(data, previous, *, correction=False):
     if previous is None or not protection_reasons(previous):
         return
     old = dict(previous)
@@ -64,7 +87,7 @@ def check_progress_preserved(data, previous):
     # Preserve identity and vendor of an issued procurement. Dates may be
     # corrected, but not silently erased; ordinary forward progress is allowed.
     changed = [k for k in ('part_id','process_order','vendor','procurement_type','processing_details')
-               if k in data and merged.get(k) != old.get(k)]
+               if k in data and merged.get(k) != old.get(k) and not (correction and k in DEFINITION_FIELDS)]
     for k in EVIDENCE:
         empty = '未手配' if k == 'status' else ''
         if _normalized(k, old.get(k)) != empty and _normalized(k, merged.get(k)) == empty:
@@ -77,10 +100,34 @@ def check_progress_preserved(data, previous):
         raise ProcurementConflict('進行済み手配の識別情報・進行記録を消去または巻き戻すことはできません。訂正・差し替えの専用処理は後続開発です。')
 
 
-def check_part_progress_for_removal(conn, part_id):
-    cur = conn.execute('SELECT * FROM procurements WHERE part_id=?', (part_id,))
+def normal_procurement_filter(conn):
+    """SQL suffix for legacy operations that address the normal route only."""
+    return ' AND is_additional=0' if any(r[1] == 'is_additional' for r in conn.execute('PRAGMA table_info(procurements)')) else ''
+
+
+def check_part_progress_for_removal(conn, part_id, *, normal_only=False):
+    cur = conn.execute('SELECT * FROM procurements WHERE part_id=?' + (normal_procurement_filter(conn) if normal_only else ''), (part_id,))
     keys = [d[0] for d in cur.description]
     for row in cur:
-        reasons = protection_reasons(dict(zip(keys,row)))
+        record = dict(zip(keys,row))
+        if record.get('is_additional'):
+            raise ProcurementConflict('追加手配記録あり：部品要求を維持します。')
+        reasons = protection_reasons(record)
         if reasons:
             raise ProcurementConflict('進行情報あり（'+'、'.join(reasons)+'）：既存手配を維持します。')
+
+
+def check_additional_progress(data, previous, *, conn=None):
+    """An explicitly registered additional route is independent of bulk coverage.
+
+    Preserve recorded execution and route identity; only the selected step's
+    ordinary editable fields may change. Registration metadata is not editable here.
+    """
+    old = dict(previous)
+    if not old.get('is_additional'):
+        raise ProcurementConflict('追加手配工程を指定してください。')
+    for key in ('part_id', 'is_additional', 'route_id', 'additional_quantity',
+                'reason', 'proposer', 'approver', 'remarks'):
+        if key in data and data[key] != old.get(key):
+            raise ProcurementConflict('追加手配の対象・登録情報は変更できません。')
+    check_progress_preserved(data, old, correction=definition_correction_allowed(conn, data, old) if conn is not None else False)

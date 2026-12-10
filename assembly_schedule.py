@@ -77,3 +77,49 @@ def apply_assembly_schedule(conn, anchor_id, final_due, settings, expected, save
                 conn.execute('UPDATE production_orders SET parts_completion_date=?, parts_issue_start_date=?, parts_issue_end_date=?, assembly_start_date=?, assembly_finish_date=?, updated_at=? WHERE id=?', (*r['dates'], r['due'], now, r['id']))
             if save_missing and None in r['stored']:
                 conn.execute('UPDATE assembly_process_masters SET collection_gap_days=COALESCE(collection_gap_days,?), issue_lead_days=COALESCE(issue_lead_days,?), assembly_gap_days=COALESCE(assembly_gap_days,?), updated_at=? WHERE id=?', (*r['settings'], now, r['master_id']))
+
+
+
+def preview_bulk_assembly_schedule(conn, production_numbers=None):
+    """Preview each production number once, using its own existing finish/customer due."""
+    anchors = conn.execute('SELECT production_no, MIN(id) AS anchor_id FROM production_orders GROUP BY production_no ORDER BY production_no').fetchall()
+    targets = None if production_numbers is None else set(production_numbers)
+    results = []
+    for row in anchors:
+        number, anchor_id = row['production_no'], row['anchor_id']
+        if targets is not None and number not in targets:
+            continue
+        item = dict(number=number, anchor_id=anchor_id, final_due=None, plan=[], error='')
+        try:
+            _, due = preview_assembly_schedule(conn, anchor_id)
+            if not due:
+                raise AssemblyExpansionError('最終工程納期が未設定、または顧客納期が不一致です。個別試算で指定してください。')
+            item['final_due'] = due
+            item['plan'] = preview_assembly_schedule(conn, anchor_id, due)
+        except AssemblyExpansionError as exc:
+            item['error'] = str(exc)
+        results.append(item)
+    return results
+
+
+def apply_bulk_assembly_schedule(conn, selected):
+    """Validate every selected preview before changing any row. No master writes."""
+    if conn.in_transaction:
+        raise AssemblyExpansionError('別の更新処理が進行中です。再試算してください。')
+    selected = list(selected)
+    if len({p['number'] for p in selected}) != len(selected):
+        raise AssemblyExpansionError('対象製番が重複しています。')
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        current = {p['number']: p for p in preview_bulk_assembly_schedule(conn, [p['number'] for p in selected])}
+        for p in selected:
+            if p['error'] or not p['plan'] or current.get(p['number']) != p:
+                raise AssemblyExpansionError(f"{p['number']}：試算後にデータが変更されたか、試算できない対象です。再試算してください。")
+        now = datetime.now().isoformat(timespec='seconds')
+        count = 0
+        for p in selected:
+            for r in p['plan']:
+                if r['dates'] != r['old_dates'] or r['due'] != r['old_finish']:
+                    conn.execute('UPDATE production_orders SET parts_completion_date=?, parts_issue_start_date=?, parts_issue_end_date=?, assembly_start_date=?, assembly_finish_date=?, updated_at=? WHERE id=?', (*r['dates'], r['due'], now, r['id']))
+                    count += 1
+        return count

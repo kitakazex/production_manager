@@ -1,4 +1,5 @@
-"""Backward scheduling and explicit application for a single BOM part's procurement route."""
+"""Backward scheduling and explicit application for a single BOM part's normal procurement route."""
+from procurement_conflicts import normal_procurement_filter
 from datetime import date, datetime
 from working_calendar import WorkingCalendar, CalendarCalculationError
 
@@ -28,7 +29,7 @@ def preview_procurement_schedule(conn, part_id, master_id):
     steps = conn.execute('''SELECT process_order, procurement_type, processing_details,
         vendor, lead_time_days FROM route_master_steps WHERE route_master_id=? ORDER BY process_order''', (master_id,)).fetchall()
     rows = conn.execute('''SELECT process_order, procurement_type, processing_details,
-        vendor, due_date, status, planned_start_date FROM procurements WHERE part_id=? ORDER BY process_order''', (part_id,)).fetchall()
+        vendor, due_date, status, planned_start_date FROM procurements WHERE part_id=?''' + normal_procurement_filter(conn) + ' ORDER BY process_order', (part_id,)).fetchall()
     if not steps:
         raise ProcurementScheduleError('工程マスタに工程がありません。')
     if [s[0] for s in steps] != [r[0] for r in rows]:
@@ -62,7 +63,7 @@ def _snapshot(conn, part_id, master_id):
         ('SELECT * FROM parts WHERE id=?', part_id),
         ('SELECT * FROM route_masters WHERE id=?', master_id),
         ('SELECT * FROM route_master_steps WHERE route_master_id=? ORDER BY process_order,id', master_id),
-        ('SELECT * FROM procurements WHERE part_id=? ORDER BY process_order,id', part_id),
+        ('SELECT * FROM procurements WHERE part_id=?' + normal_procurement_filter(conn) + ' ORDER BY process_order,id', part_id),
     ]
     return tuple(tuple(tuple(r) for r in conn.execute(q, (v,))) for q,v in queries)
 
@@ -96,7 +97,7 @@ def _apply_in_transaction(conn, part_id, master_id, expected):
         if (old_due, old_start) == (due, start):
             continue
         # Do not change an already performed operation in this first implementation.
-        record = conn.execute('SELECT id, actual_received_date FROM procurements WHERE part_id=? AND process_order=?', (part_id, seq)).fetchone()
+        record = conn.execute('SELECT id, actual_received_date FROM procurements WHERE part_id=? AND process_order=?' + normal_procurement_filter(conn), (part_id, seq)).fetchone()
         if status != '未手配' or record[1]:
             raise ProcurementScheduleError(f'工程{seq}：手配済みまたは実績ありの工程は今回の一括反映対象外です。')
         conn.execute('UPDATE procurements SET planned_start_date=?, due_date=?, updated_at=? WHERE id=?', (start, due, now, record[0]))
@@ -104,7 +105,7 @@ def _apply_in_transaction(conn, part_id, master_id, expected):
     return changed
 
 
-def preview_production_procurement(conn, production_no, assembly_process=None):
+def preview_production_procurement(conn, production_no=None, assembly_process=None):
     """Read-only batch preview. Never guess between multiple matching routes."""
     if conn.in_transaction:
         raise ProcurementScheduleError('別の更新処理が進行中です。')
@@ -112,13 +113,13 @@ def preview_production_procurement(conn, production_no, assembly_process=None):
     with conn:
         conn.execute('BEGIN')
         parts = conn.execute('''SELECT pt.id, po.assembly_process, pt.part_no, pt.part_name,
-            po.parts_completion_date FROM parts pt JOIN production_orders po
-            ON po.id=pt.production_order_id WHERE po.production_no=?
+            po.parts_completion_date, po.production_no FROM parts pt JOIN production_orders po
+            ON po.id=pt.production_order_id WHERE (? IS NULL OR po.production_no=?)
             AND (? IS NULL OR po.assembly_process=?)
-            ORDER BY po.assembly_process, pt.part_no, pt.id''', (production_no, assembly_process, assembly_process)).fetchall()
+            ORDER BY po.production_no, po.assembly_process, pt.part_no, pt.id''', (production_no, production_no, assembly_process, assembly_process)).fetchall()
         for part in parts:
-            part_id, assembly, number, name, target = part
-            item = dict(part_id=part_id, assembly=assembly, part_no=number, part_name=name,
+            part_id, assembly, number, name, target, prod_no = part
+            item = dict(part_id=part_id, production_no=prod_no, assembly=assembly, part_no=number, part_name=name,
                         target=target or '', master='', plan=[], status='計算不可', reason='')
             masters = conn.execute('SELECT id, route_name FROM route_masters WHERE part_no=? ORDER BY id', (number,)).fetchall()
             if not masters:
@@ -134,11 +135,13 @@ def preview_production_procurement(conn, production_no, assembly_process=None):
                         errors.append(f'{route_name}: {exc}')
                 if len(matches) == 1:
                     item['master'], item['plan'], item['master_id'], item['expected'] = matches[0]
-                    actual = dict(conn.execute('SELECT process_order, actual_received_date FROM procurements WHERE part_id=?', (part_id,)).fetchall())
+                    actual = dict(conn.execute('SELECT process_order, actual_received_date FROM procurements WHERE part_id=?' + normal_procurement_filter(conn), (part_id,)).fetchall())
                     protected = [str(r[0]) for r in item['plan'] if (r[5], r[9]) != (r[7], r[6]) and (r[8] != '未手配' or actual.get(r[0]))]
                     item['status'] = '要確認' if protected else '計算成功'
                     if protected:
                         item['reason'] = '変更対象に手配済み・実績ありの工程: ' + ', '.join(protected)
+                    elif not any((r[5], r[9]) != (r[7], r[6]) for r in item['plan']):
+                        item['reason'] = '変更なし（既存日程と試算結果が一致）'
                 elif matches:
                     item['status'] = '要確認'
                     item['reason'] = '適合マスタが複数あります。個別試算で選択してください。'

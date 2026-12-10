@@ -10,6 +10,7 @@ def upsert_bom_rows(conn, rows, source_file, normalize_assembly_process, parse_d
 def _upsert_bom_rows(conn, rows, source_file, normalize_assembly_process, parse_date, statuses):
     """従来BOM取込を部品＋初期手配へ振り分ける互換インポート。"""
     now = datetime.now().isoformat(timespec="seconds")
+    conflict_filter = " WHERE is_additional=0" if "is_additional" in {r[1] for r in conn.execute("PRAGMA table_info(procurements)")} else ""
     count = 0
     errors: list[str] = []
     for i, row in enumerate(rows, start=1):
@@ -140,12 +141,12 @@ def _upsert_bom_rows(conn, rows, source_file, normalize_assembly_process, parse_
             status = "未手配"
         # 従来BOMの発注情報は工程順10の「初期手配」として保持する。
         conn.execute(
-            """
+            f"""
             INSERT INTO procurements (
                 part_id, process_order, procurement_type, processing_details,
                 vendor, due_date, issue_date, status, notes, created_at, updated_at
             ) VALUES (?, 10, '加工', '初期手配', ?, ?, ?, ?, '', ?, ?)
-            ON CONFLICT(part_id, process_order) DO UPDATE SET
+            ON CONFLICT(part_id, process_order){conflict_filter} DO UPDATE SET
                 vendor=excluded.vendor,
                 due_date=excluded.due_date,
                 issue_date=excluded.issue_date,

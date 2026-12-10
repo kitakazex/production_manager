@@ -44,6 +44,9 @@ def unavailable_requirements(conn, *, exclude_bulk_id=None):
     if 'part_flow_milestones' in tables:
         for (pid,) in conn.execute('SELECT DISTINCT part_id FROM part_flow_milestones'):
             blocked.setdefault(pid, '部品フロー実績があります。')
+    if 'mes_work_order_sources' in tables:
+        for (pid,) in conn.execute("SELECT DISTINCT part_id FROM mes_work_order_sources WHERE kind='individual'"):
+            blocked.setdefault(pid, '個別製作指示が発行済みです。')
     return blocked
 
 
