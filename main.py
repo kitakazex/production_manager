@@ -9,6 +9,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,8 @@ from work_order_quantities import (create_work_order_quantity_tables, list_quant
     quantity_totals, register_quantity_record, available_input_quantity,
     list_quantity_inconsistencies, update_quantity_record, delete_quantity_record, WorkOrderQuantityError)
 from work_orders import create_work_order_tables, register_work_order, list_work_orders, WorkOrderError
+from work_order_source_display import source_production_labels
+from work_order_search import filter_work_orders, source_part_names
 from mes_route_planning import (ensure_plan_columns, list_matching_masters,
                                 preview_route, expand_route, MesRoutePlanningError)
 from work_order_deliveries import (create_work_order_delivery_tables, register_delivery,
@@ -35,6 +38,8 @@ from work_order_operations import (create_work_order_operation_tables, list_orde
 from manufacturing_flow import (create_tables, add_step, assign_owner, can_start, set_step_state,
                                 list_steps, next_milestone, record_milestone, FlowError, STATES, OWNERS)
 from assembly_master_store import ensure_assembly_master_tables, format_assembly_master_id
+from assembly_actuals import update_assembly_state, ASSEMBLY_STATES
+from assembly_attention import assembly_warning, pending_parts, pending_sub_assys
 from assembly_master_ui import AssemblyMastersWidget
 from working_calendar_store import ensure_calendar_tables
 from working_calendar_ui import WorkingCalendarWidget
@@ -42,7 +47,20 @@ from bulk_procurement_candidates import ensure_candidate_settings
 from procurement_conflicts import check_individual_progress, check_additional_progress, ProcurementConflict, active_bulk_number, protection_reasons, check_part_progress_for_removal
 from bom_import import upsert_bom_rows as import_bom_rows
 from bulk_progress_view import bulk_progress_view, filter_supply_focus
+from bulk_execution_view import bulk_execution_index, bulk_execution_text
 from admin_mode import AdminMode
+from progress_tree_start import split_label
+from progress_reverse_start import display_status
+from progress_attention import attention_index, attention_judgement, is_late, operation_attention
+from progress_attention_context import investigation_text
+from progress_part_projection import part_progress, part_progress_index
+from common_progress_master import STATUS_PROGRESS as STANDARD_PROGRESS
+from assembly_supply_actuals import ensure_assembly_supply_actuals, supply_records, resolve_supply_target, update_supply_stage, STATES as ASSEMBLY_LOGISTICS_STATES
+from progress_logistics import STAGES as LOGISTICS_STAGES, PERCENT as LOGISTICS_PERCENT, label as logistics_label, final_procurement, set_stage, is_final_link, canonical_stage
+from progress_procurement_route import route_progress_text, started_procurement_ids, selected_route_progress
+from progress_completion import completed_procurement_ids, projected_status, projected_progress, stored_status
+from progress_quantity_projection import LABELS as QUANTITY_LABELS, quantity_labels
+from progress_delivery_projection import LABELS as DELIVERY_LABELS, delivery_labels
 from procurement_step_edit import edit_choices, process_editable, edited_definition
 from additional_procurement_ui import AdditionalProcurementDialog
 from bulk_additional_procurement import bulk_source, list_bulk_additions, bulk_addition_detail
@@ -108,7 +126,7 @@ DB_PATH = DATA_DIR / "production.db"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 
 STATUSES = ["未手配", "発注済", "納入済", "入庫済", "出庫済"]
-ORDER_STATES = ["計画", "進行中", "完了", "保留"]
+ORDER_STATES = list(ASSEMBLY_STATES)
 
 BOM_HEADER_ALIASES = {
     "production_no": ["製番", "製造番号", "工番", "jobno", "jobnumber", "job_no"],
@@ -182,12 +200,13 @@ ORDER_HEADER_ALIASES = {
 
 
 def _mes_status_qcolor(name: str) -> QColor:
-    """一覧・ツリーの警告文字色だけをテーマに応じて調整する。"""
-    if name == "red":
-        app = QApplication.instance()
-        dark = bool(app and app.palette().color(QPalette.Window).lightness() < 128)
-        return QColor("#F18A63" if dark else "#B84327")
-    return QColor(name)
+    """状態文字をテーマに合う色で表示する。"""
+    app = QApplication.instance()
+    dark = bool(app and app.palette().color(QPalette.Window).lightness() < 128)
+    dark_colors = {"red": "#F18A63", "blue": "#83C5FF", "purple": "#D0B0F5",
+                   "green": "#81D6A0", "darkorange": "#F5BA70", "black": "#E8EEF8"}
+    light_colors = {"red": "#B84327"}
+    return QColor((dark_colors if dark else light_colors).get(name, name))
 
 
 def normalize_header(value: Any) -> str:
@@ -255,7 +274,8 @@ def _progress_master(conn: sqlite3.Connection) -> dict[str, int]:
         "SELECT value, COALESCE(progress_percent, 0) FROM choice_masters WHERE category='status'"
     ).fetchall()
     result = {str(row[0]): int(row[1] or 0) for row in rows}
-    return result or {"未手配": 0, "発注済": 25, "納入済": 65, "入庫済": 85, "出庫済": 100}
+    from common_progress_master import STATUS_PROGRESS
+    return {**result, **STATUS_PROGRESS}
 
 
 def _prepare_excel_frames(db: "Database") -> dict[str, pd.DataFrame]:
@@ -675,6 +695,8 @@ class Database:
         ensure_candidate_settings(self.conn)
         ensure_bulk_orders(self.conn)
         ensure_assembly_plan_links(self.conn)
+        from assembly_supply_actuals import ensure_assembly_supply_actuals
+        ensure_assembly_supply_actuals(self.conn)
         # 工程実績・納品後の管理は手配ステータスと独立した追加表に保存する。
         create_tables(self.conn)
         # 製番から独立したMES製作指示（既存の部品・手配・加工実績は変更しない）。
@@ -690,6 +712,12 @@ class Database:
         ensure_work_order_sources(self.conn)
         from work_order_issue import ensure_issue_schema
         ensure_issue_schema(self.conn)
+        from bulk_allocation import ensure_allocation_schema
+        ensure_allocation_schema(self.conn)
+        from bulk_issue import ensure_bulk_issue_schema
+        ensure_bulk_issue_schema(self.conn)
+        from assembly_completion import ensure_completion_history
+        ensure_completion_history(self.conn)
 
     def ensure_assembly_finish_column(self) -> None:
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(production_orders)")}
@@ -945,18 +973,14 @@ class Database:
 
     def _seed_editable_masters(self) -> None:
         now=datetime.now().isoformat(timespec="seconds")
-        defaults={
-            "procurement_type":[("材料",10,None),("加工",20,None),("購入品",30,None),("社内加工",40,None),("検査",50,None),("納品",60,None)],
-            "status":[("未手配",10,0),("発注済",20,25),("納入済",30,65),("入庫済",40,85),("出庫済",50,100)],
-        }
-        for category,rows in defaults.items():
-            for value,order,progress in rows:self.conn.execute("INSERT OR IGNORE INTO choice_masters(category,value,sort_order,progress_percent,created_at,updated_at) VALUES(?,?,?,?,?,?)",(category,value,order,progress,now,now))
         for category,sql in {
             "processing_details":"SELECT DISTINCT processing_details FROM procurements WHERE TRIM(processing_details)<>''",
             "procurement_type":"SELECT DISTINCT procurement_type FROM procurements WHERE TRIM(procurement_type)<>''",
             "status":"SELECT DISTINCT status FROM procurements WHERE TRIM(status)<>''",
         }.items():
             for row in self.conn.execute(sql):self.conn.execute("INSERT OR IGNORE INTO choice_masters(category,value,sort_order,progress_percent,created_at,updated_at) VALUES(?,?,100,NULL,?,?)",(category,row[0],now,now))
+        from common_progress_master import seed_standard_choices
+        seed_standard_choices(self.conn,now)
         # 発注先・作業区は利用者の明示登録のみ。旧データは保持する。
 
     def seed_sample_data(self) -> None:
@@ -989,7 +1013,7 @@ class Database:
         "orders": "生産計画（部品・手配を含む）",
         "parts": "部品表（配下の手配を含む）",
         "procurements": "手配",
-        "route_masters": "品番別 持ち回り工程マスタ",
+        "route_masters": "加工工程マスタ",
         "vendors": "発注先マスタ",
         "processing_details": "加工内容マスタ",
         "procurement_type": "手配区分マスタ",
@@ -1036,6 +1060,8 @@ class Database:
     def clear_scope(self, scope: str) -> int:
         from work_order_issue import guard_archive_scope
         guard_archive_scope(self.conn, scope)
+        if scope in ("status","procurement_type"):
+            raise ValueError("標準業務ルールを含むため、一括置換・クリアはできません。")
         if scope == "procurements":
             from procurement_cleanup import clear_all_procurement
             return clear_all_procurement(self.conn)
@@ -1061,6 +1087,8 @@ class Database:
     def archive_scope(self, scope: str, label: str = "") -> tuple[int, int]:
         from work_order_issue import guard_archive_scope
         guard_archive_scope(self.conn, scope)
+        if scope in ("status","procurement_type"):
+            raise ValueError("標準業務ルールを含むため、一括置換・クリアはできません。")
         payload = self.snapshot_scope(scope)
         count = self.snapshot_count(payload)
         if count == 0:
@@ -1109,6 +1137,8 @@ class Database:
         scope = archive["scope"]
         from work_order_issue import guard_archive_scope
         guard_archive_scope(self.conn, scope)
+        if scope in ("status","procurement_type"):
+            raise ValueError("標準業務ルールを含むため、一括置換・クリアはできません。")
         payload = json.loads(archive["payload_json"])
         # 復帰は対象範囲をアーカイブ時点の内容へ置換する。IDと親子関係も復元する。
         self.conn.execute("PRAGMA foreign_keys = OFF")
@@ -1179,7 +1209,7 @@ class Database:
             "SELECT * FROM production_orders WHERE id=?", (order_id,)
         ).fetchone()
 
-    def save_order(self, data: dict[str, Any], order_id: int | None = None) -> None:
+    def save_order(self, data: dict[str, Any], order_id: int | None = None, *, preserve_state: bool = False) -> None:
         now = datetime.now().isoformat(timespec="seconds")
         fields = [
             "series", "production_no", "delivery_user", "due_date", "assembly_process",
@@ -1192,6 +1222,10 @@ class Database:
             existing = self.conn.execute("SELECT * FROM production_orders WHERE id=?", (order_id,)).fetchone() if order_id is not None else None
             if order_id is not None and existing is None:
                 raise ValueError("生産計画が見つかりません。")
+            if preserve_state and existing is not None:
+                data = {**data, "state": existing["state"]}
+            from assembly_completion import guard_plan_state
+            guard_plan_state(self.conn, existing["state"] if existing is not None else None, data["state"])
             from order_identity import validate_identity
             validate_identity(self.conn, existing, {**data, '_updated_at': now})
             master = next((m for m in self.conn.execute("SELECT id FROM assembly_process_masters WHERE series=?", (data['series'],)) if format_assembly_master_id(m['id']) == data['assembly_process']), None)
@@ -1243,7 +1277,7 @@ class Database:
 
             state = str(row.get("state") or "計画").strip()
             if state not in ORDER_STATES:
-                errors.append(f"{i}行目: 状態 '{state}' は未定義のため「計画」を使用しました")
+                errors.append(f"{i}行目: 状態 '{state}' は未定義のため新規行は「計画」、既存行は現在の状態を維持しました")
                 state = "計画"
 
             values = {
@@ -1269,42 +1303,54 @@ class Database:
                 errors.append(f"{i}行目: 組立完了予定日が不正のため既存値を維持しました")
                 finish_supplied = False
             exists = self.conn.execute(
-                "SELECT 1 FROM production_orders WHERE production_no=? AND assembly_process=?",
+                "SELECT state FROM production_orders WHERE production_no=? AND assembly_process=?",
                 (production_no, values["assembly_process"] or "No.1"),
             ).fetchone()
-            self.conn.execute(
-                """
-                INSERT INTO production_orders (
-                    series, production_no, delivery_user, due_date, assembly_process,
-                    parts_completion_date, parts_issue_start_date, parts_issue_end_date,
-                    assembly_start_date, witness_date, shipping_date,
-                    priority, state, notes, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(production_no, assembly_process) DO UPDATE SET
-                    series=excluded.series,
-                    delivery_user=excluded.delivery_user,
-                    due_date=excluded.due_date,
-                    assembly_process=excluded.assembly_process,
-                    parts_completion_date=excluded.parts_completion_date,
-                    parts_issue_start_date=excluded.parts_issue_start_date,
-                    parts_issue_end_date=excluded.parts_issue_end_date,
-                    assembly_start_date=excluded.assembly_start_date,
-                    witness_date=excluded.witness_date,
-                    shipping_date=excluded.shipping_date,
-                    priority=excluded.priority,
-                    state=excluded.state,
-                    notes=excluded.notes,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    values["series"], values["production_no"], values["delivery_user"], values["due_date"],
-                    values["assembly_process"], values["parts_completion_date"],
-                    values["parts_issue_start_date"], values["parts_issue_end_date"],
-                    values["assembly_start_date"], values["witness_date"],
-                    values["shipping_date"], values["priority"], values["state"],
-                    values["notes"], now, now,
-                ),
-            )
+            try:
+                from assembly_completion import guard_plan_state
+                if exists is None or str(row.get("state") or "").strip() in ORDER_STATES:
+                    guard_plan_state(self.conn, exists[0] if exists else None, values["state"])
+            except ValueError as exc:
+                errors.append(f"{i}行目: {exc}")
+                continue
+            try:
+                self.conn.execute(
+                    """
+                    INSERT INTO production_orders (
+                        series, production_no, delivery_user, due_date, assembly_process,
+                        parts_completion_date, parts_issue_start_date, parts_issue_end_date,
+                        assembly_start_date, witness_date, shipping_date,
+                        priority, state, notes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(production_no, assembly_process) DO UPDATE SET
+                        series=excluded.series,
+                        delivery_user=excluded.delivery_user,
+                        due_date=excluded.due_date,
+                        assembly_process=excluded.assembly_process,
+                        parts_completion_date=excluded.parts_completion_date,
+                        parts_issue_start_date=excluded.parts_issue_start_date,
+                        parts_issue_end_date=excluded.parts_issue_end_date,
+                        assembly_start_date=excluded.assembly_start_date,
+                        witness_date=excluded.witness_date,
+                        shipping_date=excluded.shipping_date,
+                        priority=excluded.priority,
+                        state=CASE WHEN ? THEN excluded.state ELSE production_orders.state END,
+                        notes=excluded.notes,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        values["series"], values["production_no"], values["delivery_user"], values["due_date"],
+                        values["assembly_process"], values["parts_completion_date"],
+                        values["parts_issue_start_date"], values["parts_issue_end_date"],
+                        values["assembly_start_date"], values["witness_date"],
+                        values["shipping_date"], values["priority"], values["state"],
+                        values["notes"], now, now,
+                        str(row.get("state") or "").strip() in ORDER_STATES,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                errors.append(f"{i}行目: {exc}")
+                continue
             if finish_supplied:
                 self.conn.execute("UPDATE production_orders SET assembly_finish_date=? WHERE production_no=? AND assembly_process=?",
                                   (finish_value, production_no, values["assembly_process"]))
@@ -1412,7 +1458,7 @@ class Database:
             "SELECT * FROM procurements WHERE id=?", (procurement_id,)
         ).fetchone()
 
-    def save_procurement(self, data: dict[str, Any], procurement_id: int | None = None) -> None:
+    def save_procurement(self, data: dict[str, Any], procurement_id: int | None = None, *, sync_tree_start=False) -> str | None:
         if "_admin_rollback" in data:
             from admin_procurement import rollback_status
             mode = getattr(self, "admin_mode", None)
@@ -1421,6 +1467,9 @@ class Database:
             expected, target = data["_admin_rollback"]
             rollback_status(self.conn, procurement_id, expected, target, mode=mode, confirmed=True)
             return
+        if "status" in data:
+            from progress_logistics import canonical_stage
+            data = {**data, "status": canonical_stage(data["status"])}
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             previous = self.get_procurement(procurement_id) if procurement_id is not None else None
@@ -1430,6 +1479,9 @@ class Database:
                 check_additional_progress(data, previous, conn=self.conn)
             else:
                 check_individual_progress(self.conn, data, previous)
+            from progress_logistics import validate_linked_edit
+            validate_linked_edit(self.conn, procurement_id, previous["status"] if previous is not None else None,
+                                 data.get("status"), mode=getattr(self,"admin_mode",None))
             now = datetime.now().isoformat(timespec="seconds")
             fields = [
                 "part_id", "process_order", "procurement_type", "processing_details",
@@ -1452,6 +1504,9 @@ class Database:
                     f"UPDATE procurements SET {assignments}, updated_at=? WHERE id=?",
                     values + [now, procurement_id],
                 )
+                if sync_tree_start:
+                    from progress_tree_start import sync_start
+                    return sync_start(self.conn, previous, self.get_procurement(procurement_id))
 
     def delete_procurement(self, procurement_id: int) -> None:
         with self.conn:
@@ -1510,16 +1565,33 @@ class Database:
         self.conn.execute("INSERT INTO import_history(imported_at,source_file,row_count,notes) VALUES(?,?,?,?)",(now,source_file,added+updated,"発注先マスタ取り込み\n"+"\n".join(errors[:20]))); self.conn.commit(); return added,updated,errors
 
     def list_choice_master(self,category:str)->list[sqlite3.Row]:return self.conn.execute("SELECT * FROM choice_masters WHERE category=? ORDER BY sort_order,value COLLATE NOCASE",(category,)).fetchall()
-    def master_values(self,category:str)->list[str]:return [r["value"] for r in self.list_choice_master(category)]
+    def master_values(self,category:str)->list[str]:
+        values = [r["value"] for r in self.list_choice_master(category)]
+        if category == "status":
+            # Display-only stages are not stored as independent procurement transitions.
+            return [v for v in values if v not in ("手配済","着手中","入庫","入庫確認済","入庫済（確認）")]
+        return values
     def save_choice_master(self,category:str,value:str,sort_order:int=100,progress_percent:int|None=None,item_id:int|None=None)->int:
         value=value.strip()
         if not value:raise ValueError("名称は必須です。")
+        from common_progress_master import STANDARD_STATUSES, STATUS_PROGRESS, PROCUREMENT_TYPES
+        protected = PROCUREMENT_TYPES if category == "procurement_type" else (*STANDARD_STATUSES, *STATUS_PROGRESS) if category == "status" else ()
+        if category == "status" and value == "着手中": progress_percent = None
+        old = self.conn.execute("SELECT value FROM choice_masters WHERE id=?",(item_id,)).fetchone() if item_id is not None else None
+        if (old and old[0] in protected) or value in protected:
+            if old is None or value != old[0] or (category == "status" and progress_percent != STATUS_PROGRESS.get(value)):
+                raise ValueError("標準値は業務ルールにより固定されています。表示順のみ変更できます。")
         now=datetime.now().isoformat(timespec="seconds")
         if item_id is None:
             cur=self.conn.execute("INSERT INTO choice_masters(category,value,sort_order,progress_percent,created_at,updated_at) VALUES(?,?,?,?,?,?)",(category,value,sort_order,progress_percent,now,now)); item_id=cur.lastrowid
         else:self.conn.execute("UPDATE choice_masters SET value=?,sort_order=?,progress_percent=?,updated_at=? WHERE id=?",(value,sort_order,progress_percent,now,item_id))
         self.conn.commit(); return int(item_id)
-    def delete_choice_master(self,item_id:int)->None:self.conn.execute("DELETE FROM choice_masters WHERE id=?",(item_id,)); self.conn.commit()
+    def delete_choice_master(self,item_id:int)->None:
+        from common_progress_master import STANDARD_STATUSES, STATUS_PROGRESS, PROCUREMENT_TYPES
+        row=self.conn.execute("SELECT category,value FROM choice_masters WHERE id=?",(item_id,)).fetchone()
+        if row and ((row[0]=="status" and row[1] in (*STANDARD_STATUSES,*STATUS_PROGRESS)) or (row[0]=="procurement_type" and row[1] in PROCUREMENT_TYPES)):
+            raise ValueError("標準の業務ルールは削除できません。")
+        self.conn.execute("DELETE FROM choice_masters WHERE id=?",(item_id,)); self.conn.commit()
     def master_summary(self)->dict[str,list[str]]:return {"発注先":self.vendor_display_values(),"加工内容":self.master_values("processing_details"),"手配区分":self.master_values("procurement_type"),"ステータス":self.master_values("status")}
 
 
@@ -1567,7 +1639,9 @@ class Database:
                     errors.append(f"{i}行目: 指示納期または回答納期の日付が不正です")
                     continue
                 status = str(row.get("status") or "未手配").strip()
-                valid_statuses=self.master_values("status") or STATUSES
+                if status in ("入庫済（確認）", "入庫確認済", "入庫"): status = "入庫済"
+                from progress_logistics import STAGES
+                valid_statuses=list(self.master_values("status") or STATUSES)+list(STAGES)
                 if status not in valid_statuses and (not exists or "status" in original_fields):
                     errors.append(f"{i}行目: 状態 '{status}' は未定義のため「未手配」を使用しました")
                     status = "未手配"
@@ -1586,6 +1660,8 @@ class Database:
                         proposed[field] = parse_date(row[field])
                 try:
                     check_individual_progress(self.conn, proposed, exists)
+                    from progress_logistics import validate_linked_edit
+                    validate_linked_edit(self.conn, exists["id"] if exists else None, exists["status"] if exists else None, status)
                 except ProcurementConflict as exc:
                     errors.append(f"{i}行目: {exc}")
                     continue
@@ -1837,6 +1913,8 @@ class OrderDialog(QDialog):
         self.priority.setValue(3)
         self.state = QComboBox()
         self.state.addItems(ORDER_STATES)
+        self.state.setEnabled(False)
+        self.state.setToolTip("組立実績タブで状態を変更してください。")
         self.notes = QTextEdit()
         for field in (self.parts_completion_date, self.parts_issue_start_date, self.parts_issue_end_date, self.assembly_start_date, self.assembly_finish_date, self.witness_date, self.shipping_date):
             field.set_iso(None)
@@ -2215,13 +2293,7 @@ class DashboardWidget(QWidget):
     procurement_requested = Signal(int)  # 要対応行から進捗ツリーへ移動するための手配工程ID
     bottleneck_requested = Signal(str)  # 加工内容別の要対応工程一覧を開く
 
-    STATUS_PROGRESS = {
-        "未手配": 0,
-        "発注済": 25,
-        "納入済": 65,
-        "入庫済": 85,
-        "出庫済": 100,
-    }
+    STATUS_PROGRESS = STANDARD_PROGRESS
 
     def __init__(self, db: Database):
         super().__init__()
@@ -2322,7 +2394,7 @@ class DashboardWidget(QWidget):
         action_panel = QWidget()
         action_layout = QVBoxLayout(action_panel)
         action_layout.setContentsMargins(0, 0, 0, 0)
-        action_layout.addWidget(QLabel("今日の要対応（未手配・納期超過・計画目標超過） ※ダブルクリックで進捗ツリーへ"))
+        action_layout.addWidget(QLabel("今日の要対応（計画・実績の異常） ※ダブルクリックで進捗ツリーへ"))
         action_layout.addWidget(self.action_table, 1)
         self.dashboard_vertical_splitter.addWidget(action_panel)
 
@@ -2417,6 +2489,8 @@ class DashboardWidget(QWidget):
     def refresh(self):
         order_rows = self.db.list_orders()
         tree_rows = self.db.progress_tree_rows()
+        actual_attention = attention_index(self.db.conn, (r["procurement_id"] for r in tree_rows), date.today())
+        completed_ids = completed_procurement_ids(self.db.conn)
 
         series_values = sorted({r["series"] for r in order_rows})
         current = self.series_filter.currentText()
@@ -2446,25 +2520,25 @@ class DashboardWidget(QWidget):
             if row["procurement_id"] is None:
                 continue
             info["proc_count"] += 1
-            progress = self.procurement_progress(row["procurement_status"])
+            progress = projected_progress(self.procurement_progress(row["procurement_status"]), row["procurement_id"] in completed_ids)
             info["progress"].append(progress)
-            judgement, _color, problem = self.procurement_judgement(row)
+            judgement, _color, problem = attention_judgement(actual_attention.get(row["procurement_id"]), self.procurement_judgement(row), row["procurement_id"] in completed_ids)
             if not problem:
                 continue
             info["problems"] += 1
-            if judgement in ("納期超過", "目標超過"):
+            if is_late(judgement):
                 info["late"] += 1
             detail = row["processing_details"] or "（加工内容未設定）"
             info["causes"][detail] = info["causes"].get(detail, 0) + 1
             b = bottlenecks.setdefault(detail, {"total": 0, "unarranged": 0, "late": 0, "vendors": {}})
             b["total"] += 1
-            if judgement in ("未手配", "手配なし", "納期未設定"):
+            if any(x in judgement.split(" / ") for x in ("未手配", "手配なし", "納期未設定")):
                 b["unarranged"] += 1
-            if judgement in ("納期超過", "目標超過"):
+            if is_late(judgement):
                 b["late"] += 1
             vendor = row["vendor"] or "未設定"
             b["vendors"][vendor] = b["vendors"].get(vendor, 0) + 1
-            priority = 1 if judgement == "納期超過" else 2 if judgement == "目標超過" else 3
+            priority = 2 if judgement == "目標超過" else 1 if is_late(judgement) or "工程停止" in judgement else 3
             action_rows.append((priority, row, judgement))
 
         for info in orders.values():
@@ -2574,7 +2648,7 @@ class DashboardWidget(QWidget):
             label = "至急" if priority == 1 else "高" if priority == 2 else "確認"
             vals = [label, row["production_no"], row["assembly_process"], row["part_no"] or "",
                     row["processing_details"] or "", row["vendor"] or "", row["procurement_due_date"] or "",
-                    row["procurement_status"] or "", judgement]
+                    projected_status(row["procurement_type"], row["procurement_status"], row["procurement_id"] in completed_ids), judgement]
             for c, value in enumerate(vals):
                 item = QTableWidgetItem(str(value))
                 if c in (0, 8):
@@ -2586,7 +2660,7 @@ class DashboardWidget(QWidget):
 
         average = round(sum(x["progress_value"] for x in all_infos) / len(all_infos)) if all_infos else 0
         self.summary.setText(
-            f"全体手配進捗 {average}% ／ 要対応工程 {len(action_rows)}件 ／ "
+            f"全体工程状態平均 {average}% ／ 要対応工程 {len(action_rows)}件 ／ "
             f"表示中の生産計画 {len(filtered_orders)}件"
         )
 
@@ -2630,17 +2704,20 @@ class BottleneckDetailsDialog(QDialog):
     def refresh(self) -> None:
         # ダッシュボードの集計と同じ判定基準を再使用する。
         rows = []
-        for row in self.db.progress_tree_rows():
+        tree_rows = self.db.progress_tree_rows()
+        actual_attention = attention_index(self.db.conn, (r["procurement_id"] for r in tree_rows), date.today())
+        completed_ids = completed_procurement_ids(self.db.conn)
+        for row in tree_rows:
             if row["procurement_id"] is None:
                 continue
             detail = row["processing_details"] or "（加工内容未設定）"
             if detail != self.processing_details:
                 continue
-            judgement, _color, is_problem = DashboardWidget.procurement_judgement(row)
+            judgement, _color, is_problem = attention_judgement(actual_attention.get(row["procurement_id"]), DashboardWidget.procurement_judgement(row), row["procurement_id"] in completed_ids)
             if is_problem:
                 rows.append((row, judgement))
         rows.sort(key=lambda pair: (
-            0 if pair[1] == "納期超過" else 1 if pair[1] == "目標超過" else 2,
+            1 if pair[1] == "目標超過" else 0 if is_late(pair[1]) else 2,
             pair[0]["procurement_due_date"] or "9999",
             pair[0]["production_no"], pair[0]["assembly_process"]
         ))
@@ -2652,14 +2729,14 @@ class BottleneckDetailsDialog(QDialog):
                 judgement, row["production_no"], row["assembly_process"],
                 row["part_no"] or "", row["part_name"] or "",
                 row["process_order"], row["procurement_due_date"] or "",
-                row["procurement_status"] or ""
+                projected_status(row["procurement_type"], row["procurement_status"], row["procurement_id"] in completed_ids)
             ]
             for column, value in enumerate(vals):
                 item = QTableWidgetItem(str(value))
                 if column == 0:
                     item.setData(Qt.UserRole, int(row["procurement_id"]))
                 if column == 2:
-                    item.setForeground(_mes_status_qcolor("red" if judgement in ("納期超過", "目標超過") else "darkorange"))
+                    item.setForeground(_mes_status_qcolor("red" if is_late(judgement) else "darkorange"))
                 self.table.setItem(index, column, item)
         self.table.setSortingEnabled(True)
         self.count_label.setText(f"要対応工程 {len(rows)}件（工程単位で集計）")
@@ -2843,6 +2920,20 @@ def open_data_management(parent: QWidget, db: Database, on_change, scope: str):
         on_change()
 
 
+def assembly_process_names(conn, rows):
+    """生産計画と組立実績で同じ組立工程名称を使用する。"""
+    linked = {int(r[0]): str(r[1]) for r in conn.execute("""
+        SELECT l.production_order_id, m.process_name
+        FROM assembly_plan_master_links l
+        JOIN assembly_process_masters m ON m.id = l.master_id
+    """)}
+    masters = {(str(m["series"]), format_assembly_master_id(m["id"])): str(m["process_name"])
+               for m in conn.execute("SELECT id, series, process_name FROM assembly_process_masters")}
+    return {int(r["id"]): (linked.get(int(r["id"]))
+            or masters.get((str(r["series"]), str(r["assembly_process"])))
+            or r["assembly_process"] or "（未展開）") for r in rows}
+
+
 class OrdersWidget(QWidget):
     def __init__(self, db: Database, on_change):
         super().__init__()
@@ -2943,23 +3034,10 @@ class OrdersWidget(QWidget):
 
     def refresh(self):
         rows = self.db.list_orders()
-        # 組立工程の正体はリンク先のマスタIDで判断する。旧No.x行は未対応付けなら従来表示を残す。
-        name_rows = self.db.conn.execute("""
-            SELECT l.production_order_id, m.process_name
-            FROM assembly_plan_master_links l
-            JOIN assembly_process_masters m ON m.id = l.master_id
-        """).fetchall()
-        linked_names = {int(r[0]): str(r[1]) for r in name_rows}
-        # 旧リンクが無いID-xxx形式も、機種とマスタIDが一致すれば名称を表示する。
-        master_names = {
-            (str(m["series"]), format_assembly_master_id(m["id"])): str(m["process_name"])
-            for m in self.db.conn.execute("SELECT id, series, process_name FROM assembly_process_masters")
-        }
+        process_names = assembly_process_names(self.db.conn, rows)
         self.table.setRowCount(len(rows))
         for i, r in enumerate(rows):
-            process_name = (linked_names.get(int(r["id"]))
-                            or master_names.get((str(r["series"]), str(r["assembly_process"])))
-                            or r["assembly_process"] or "（未展開）")
+            process_name = process_names[int(r["id"])]
             vals = [
                 r["id"], r["series"], r["production_no"], r["delivery_user"] or "", r["due_date"] or "",
                 r["assembly_process"] or "", process_name, r["parts_completion_date"] or "",
@@ -2996,7 +3074,7 @@ class OrdersWidget(QWidget):
                 if QMessageBox.question(self, "製番変更", "同じ製番の全組立工程の製番を変更します。関連する部品・手配は維持します。実行しますか？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     return
             try:
-                self.db.save_order(dlg.data(), order_id)
+                self.db.save_order(dlg.data(), order_id, preserve_state=True)
             except (ValueError, sqlite3.Error) as exc:
                 QMessageBox.warning(self, "更新エラー", str(exc))
                 return
@@ -3545,8 +3623,8 @@ def confirm_vendor_picker(parent, db, combo):
 
 
 class ProcurementDialog(QDialog):
-    def __init__(self, db: Database, row=None, parent=None, *, part_id=None):
-        super().__init__(parent); self.db=db; self.setWindowTitle("手配工程")
+    def __init__(self, db: Database, row=None, parent=None, *, part_id=None, tree_edit=False):
+        super().__init__(parent); self.db=db; self.tree_edit=tree_edit; self.setWindowTitle("手配工程")
         form=QFormLayout(self)
         self.fixed_part_id = row["part_id"] if row is not None else part_id
         if self.fixed_part_id is None:
@@ -3562,7 +3640,7 @@ class ProcurementDialog(QDialog):
         self.original_type = row["procurement_type"] if row is not None else None
         self.original_details = row["processing_details"] if row is not None else None
         self.kind=QComboBox()
-        for label, value in edit_choices(self.original_type):
+        for label, value in edit_choices(self.original_type, db.master_values("procurement_type")):
             self.kind.addItem(label, value)
         self.kind.setCurrentIndex(max(0, self.kind.findData(self.original_type or "")))
         self.details=QComboBox(); self.details.addItem(""); self.details.addItems(db.master_values("processing_details")); self.details.setEditable(True)
@@ -3599,25 +3677,58 @@ class ProcurementDialog(QDialog):
             self._set_date(self.planned_start,row["planned_start_date"]); self._set_date(self.due,row["due_date"]); self._set_date(self.issue,row["issue_date"]); self._set_date(self.received,row["actual_received_date"])
             self.requested_due.set_iso(row["requested_due_date"]); self.response_due.set_iso(row["response_due_date"])
             self.status.setCurrentText(row["status"]); self.notes.setPlainText(row["notes"])
+            if row["id"] in completed_procurement_ids(db.conn):
+                completion_note = QLabel("製作指示の工程は完了（進捗100%）です。下のステータスは従来の手配・入荷記録です。工程完了の訂正は製作指示から行ってください。")
+                completion_note.setWordWrap(True)
+                form.insertRow(form.rowCount()-1, completion_note)
         self._process_draft = self.details.currentText()
         self._process_was_enabled = True
+        self._status_kind = self.kind.currentData()
+        self.kind.currentIndexChanged.connect(self._update_status_labels)
+        self._update_status_labels()
+        if self.tree_edit:
+            self.status.setEditable(False)
+            hint=QLabel("加工実績・出庫準備・出庫済の操作は製作指示タブで行います。既存の出庫状態は保持します。")
+            hint.setWordWrap(True)
+            form.insertRow(form.rowCount()-1,hint)
         self.kind.currentIndexChanged.connect(self._update_process_input)
         self._update_process_input()
         mode = getattr(db, "admin_mode", None)
-        if row is not None and mode is not None and mode.enabled:
+        if row is not None and mode is not None and mode.enabled and not (self.tree_edit and row["status"] in ("出庫準備","出庫済")):
             rollback_btn = QPushButton("管理者：ステータスを巻き戻す…")
             rollback_btn.clicked.connect(self.choose_admin_rollback)
             form.insertRow(form.rowCount()-1, rollback_btn)
+    def _update_status_labels(self, *_):
+        raw = stored_status(self._status_kind, self.status.currentText())
+        self._status_kind = self.kind.currentData()
+        values = list(self.db.master_values("status") or STATUSES)
+        if self.original_row is not None and is_final_link(self.db.conn,self.original_row["id"]):
+            values = values + list(LOGISTICS_STAGES)
+        else:
+            values = [v for v in values if v not in ("検査済","出庫準備")]
+        if self.tree_edit:
+            from procurement_step_edit import progress_tree_status_choices
+            values=progress_tree_status_choices(values,self.original_row["status"] if self.original_row else raw)
+        labels = [display_status(self._status_kind, v) for v in values]
+        self.status.clear(); self.status.addItems(list(dict.fromkeys(labels)))
+        self.status.setCurrentText(display_status(self._status_kind, raw))
+        if self.tree_edit and self.original_row and self.original_row["status"] in ("出庫準備","出庫済"):
+            self.status.setEnabled(False)
+
     def choose_admin_rollback(self):
         from admin_procurement import STATES
         old = self.original_row["status"]
-        choices = list(STATES[:STATES.index(old)]) if old in STATES else []
+        if canonical_stage(old) in LOGISTICS_STAGES and is_final_link(self.db.conn,self.original_row["id"]):
+            STATES=("発注済",)+LOGISTICS_STAGES
+        current = canonical_stage(old)
+        choices = list(STATES[:STATES.index(current)]) if current in STATES else []
         if not choices:
             QMessageBox.information(self, "巻き戻し", "前の標準ステータスがありません。"); return
-        target, ok = QInputDialog.getItem(self, "管理者：巻き戻し", "訂正後のステータス", choices, len(choices)-1, False)
+        target, ok = QInputDialog.getItem(self, "管理者：巻き戻し", "訂正後のステータス", [display_status(self.original_type, x) for x in choices], len(choices)-1, False)
         if not ok: return
+        target = stored_status(self.original_type, target)
         if QMessageBox.warning(self, "管理者：巻き戻し確認",
-                f"{old} → {target} に変更します。\n日付・実績・手配内容は変更しません。\nこの画面で編集中の他項目は保存しません。",
+                f"{display_status(self.original_type, old)} → {display_status(self.original_type, target)} に変更します。\n関連する製作指示の工程状態も訂正される場合があります。\n手配日付・数量実績・手配内容は変更しません。\nこの画面で編集中の他項目は保存しません。",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes: return
         self.admin_rollback = (self.original_row, target)
         super().accept()
@@ -3641,6 +3752,14 @@ class ProcurementDialog(QDialog):
                     "部品購入に変更すると製作工程は登録されません。変更しますか？",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
+        old = self.original_row
+        from admin_procurement import STATES as rollback_states
+        if old is not None:
+            previous, target = old["status"], stored_status(self.kind.currentData(), self.status.currentText())
+            if previous in rollback_states and target in rollback_states and rollback_states.index(target) < rollback_states.index(previous):
+                mode = getattr(self.db, "admin_mode", None)
+                message = "ステータスの巻き戻しには管理者モードが必要です。" if not getattr(mode, "enabled", False) else "管理者：ステータスを巻き戻す… ボタンから訂正してください。"
+                QMessageBox.warning(self, "巻き戻し", message); return
         if not confirm_vendor_picker(self, self.db, self.vendor):
             return
         self.confirm_definition_correction = False
@@ -3663,7 +3782,7 @@ class ProcurementDialog(QDialog):
             return {"_admin_rollback": self.admin_rollback}
         kind, details = edited_definition(self.kind.currentData(), self.details.currentText(),
                                           self.original_type, self.original_details)
-        return {"_confirm_definition_correction":self.confirm_definition_correction,"part_id":self.fixed_part_id,"process_order":self.order.value(),"procurement_type":kind,"processing_details":details,"vendor":self.vendor.currentText().strip(),"planned_start_date":self.planned_start.iso(),"due_date":self.due.iso(),"requested_due_date":self.requested_due.iso(),"response_due_date":self.response_due.iso(),"issue_date":self.issue.iso(),"actual_received_date":self.received.iso(),"status":self.status.currentText(),"notes":self.notes.toPlainText().strip()}
+        return {"_confirm_definition_correction":self.confirm_definition_correction,"part_id":self.fixed_part_id,"process_order":self.order.value(),"procurement_type":kind,"processing_details":details,"vendor":self.vendor.currentText().strip(),"planned_start_date":self.planned_start.iso(),"due_date":self.due.iso(),"requested_due_date":self.requested_due.iso(),"response_due_date":self.response_due.iso(),"issue_date":self.issue.iso(),"actual_received_date":self.received.iso(),"status":stored_status(kind, self.status.currentText()),"notes":self.notes.toPlainText().strip()}
 
 
 class ProcurementsWidget(QWidget):
@@ -3672,7 +3791,7 @@ class ProcurementsWidget(QWidget):
     supply_requested = Signal(int)  # positive part ID / negative bulk order ID
     work_order_issued = Signal(int)
 
-    PROCESS_HEADERS = ["完了", "工程順", "区分", "加工内容", "発注先", "納期", "出庫予定", "入荷実績", "状態", "判定", "着手予定", "指示納期", "回答納期", "回答差(日)"]
+    PROCESS_HEADERS = ["進捗", "工程順", "区分", "加工内容", "発注先", "納期", "出庫予定", "入荷実績", "状態", "判定", "着手予定", "指示納期", "回答納期", "回答差(日)"]
 
     def __init__(self, db, on_change):
         super().__init__()
@@ -3685,7 +3804,7 @@ class ProcurementsWidget(QWidget):
         toolbar = QHBoxLayout()
         self.prod = QComboBox(); self.prod.addItem("すべて")
         self.search = QLineEdit(); self.search.setPlaceholderText("製番・組立工程・品番・品名を検索")
-        self.status_filter = QComboBox(); self.status_filter.addItem("すべて"); self.status_filter.addItems(STATUSES)
+        self.status_filter = QComboBox(); self.status_filter.addItem("すべて"); self.status_filter.addItems(list(dict.fromkeys(STATUSES + ["手配済", "完了", *map(logistics_label, LOGISTICS_STAGES)])))
         self.problem_only = QCheckBox("要対応工程のみ")
         clear_filter_btn = _mes_action_button(QPushButton("絞り込みを解除"))
         clear_filter_btn.setToolTip("製番・部品検索・状態・要対応工程のみの絞り込みを解除します。")
@@ -3753,12 +3872,12 @@ class ProcurementsWidget(QWidget):
         left_title.setStyleSheet("font-size:16px; font-weight:bold; padding:4px;")
         left_layout.addWidget(left_title)
         self.parts = HistoryTooltipTable(0, 7, history_column=6)
-        self.parts.setHorizontalHeaderLabels(["製番", "組立工程", "品番", "品名", "手配個数", "進捗", "計画解除履歴"])
+        self.parts.setHorizontalHeaderLabels(["製番", "組立工程", "品番", "品名", "手配個数", "手配進捗／状態", "計画解除履歴"])
         self.parts.setSelectionBehavior(QTableWidget.SelectRows)
         self.parts.setSelectionMode(QTableWidget.SingleSelection)
         self.parts.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.parts.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        for c, width in enumerate((165, 110, 140, 160, 90, 90, 115)):
+        for c, width in enumerate((165, 110, 140, 160, 90, 190, 115)):
             self.parts.setColumnWidth(c, width)
         self.parts.horizontalHeader().sectionDoubleClicked.connect(self.parts.resizeColumnToContents)
         self.parts.horizontalHeader().setStretchLastSection(True)
@@ -3794,7 +3913,7 @@ class ProcurementsWidget(QWidget):
         self.detail = QGroupBox("選択工程の詳細")
         dg = QGridLayout(self.detail)
         self.detail_labels = {}
-        for idx, key in enumerate(["工程", "区分", "加工内容", "発注先", "納期", "状態", "判定", "備考", "指示納期", "回答納期", "回答差(日)"]):
+        for idx, key in enumerate(["工程", "区分", "加工内容", "発注先", "納期", "状態", "判定", "備考", "指示納期", "回答納期", "回答差(日)", *QUANTITY_LABELS, *DELIVERY_LABELS]):
             value = QLabel("-"); value.setWordWrap(True); value.setTextInteractionFlags(Qt.TextSelectableByMouse)
             self.detail_labels[key] = value
             dg.addWidget(QLabel(key), idx//4, (idx%4)*2)
@@ -3837,7 +3956,8 @@ class ProcurementsWidget(QWidget):
         return ProgressTreeWidget.STATUS_PROGRESS.get(status or "未手配", 0)
 
     @staticmethod
-    def judgement(row):
+    def judgement(row, completed=False):
+        if completed and row["procurement_type"] == "社内製作": return "完了"
         target = row["target_completion_date"] or row["target_issue_start_date"]
         if not row["due_date"]: return "納期未設定"
         if row["status"] != "出庫済" and row["due_date"] < date.today().isoformat(): return "納期超過"
@@ -3871,6 +3991,8 @@ class ProcurementsWidget(QWidget):
         selected_prod = self.prod.currentText()
         if selected_prod != "すべて": parts = [r for r in parts if r["production_no"] == selected_prod]
         all_proc = self.db.list_procurements()
+        self._completed_ids = completed_procurement_ids(self.db.conn)
+        started_ids = started_procurement_ids(self.db.conn)
         proc_by_part = {}
         for r in all_proc: proc_by_part.setdefault(r["part_id"], []).append(r)
         previous = -self.current_bulk_id if self.current_bulk_id else self.current_part_id
@@ -3882,13 +4004,11 @@ class ProcurementsWidget(QWidget):
         for i, r in enumerate(parts):
             procs = proc_by_part.get(r["id"], [])
             if r.get("bulk_covered"): procs = [x for x in procs if x["is_additional"]]
-            values_p = [self.progress_for_status(x["status"]) for x in procs]
-            progress = round(sum(values_p)/len(values_p)) if values_p else 0
-            vals = [r["production_no"], r["assembly_process"], r["part_no"], r["part_name"], int(r["quantity"] or 0), "計画登録" if r["id"] < 0 else f"{progress}%"]
+            progress_text = route_progress_text(procs, self._completed_ids, ProgressTreeWidget.STATUS_PROGRESS, started_ids, covered=bool(r.get("bulk_covered")))
+            vals = [r["production_no"], r["assembly_process"], r["part_no"], r["part_name"], int(r["quantity"] or 0), "計画登録" if r["id"] < 0 else progress_text]
             if r["id"] > 0 and (r.get("additional_quantity") != 0):
                 extra = r.get("additional_quantity")
                 vals[4] = ("要確認" if extra is None else f"追加 {extra:,}") if r.get("bulk_covered") else ("要確認" if extra is None else f'{int(r["quantity"] or 0):,} + 追加 {extra:,}')
-                vals[5] = "追加工程" if r.get("bulk_covered") else "工程別参照"
             if r["id"] < 0 and r.get("additional_quantity",0):
                 vals[4] = f'{r["quantity"]:,} + 追加 {r["additional_quantity"]:,}'
             records = releases.get((r["id"],r["production_no"],r["assembly_process"],r["part_no"]), [])
@@ -3984,11 +4104,14 @@ class ProcurementsWidget(QWidget):
         else:
             self.part_title.setText("部品を選択してください"); self.part_meta.setText("")
         status_filter=self.status_filter.currentText(); problem_only=self.problem_only.isChecked()
+        self._completed_ids = completed_procurement_ids(self.db.conn)
         display=[]
+        actual_attention = attention_index(self.db.conn, (r["id"] for r in rows), date.today())
         for r in rows:
-            judge=self.judgement(r)
-            if status_filter!="すべて" and r["status"]!=status_filter: continue
-            if problem_only and judge=="正常" and r["status"]!="未手配": continue
+            judge=self.judgement(r, r["id"] in self._completed_ids)
+            judge=attention_judgement(actual_attention.get(r["id"]), (judge, "green", judge not in ("完了", "正常")), r["id"] in self._completed_ids)[0]
+            if status_filter!="すべて" and projected_status(r["procurement_type"], r["status"], r["id"] in self._completed_ids)!=status_filter: continue
+            if problem_only and (judge=="完了" or (judge=="正常" and r["status"]!="未手配")): continue
             display.append((r,judge))
         previous_id = self.selected_id()
         previous_block = self.processes.blockSignals(True)
@@ -3998,20 +4121,25 @@ class ProcurementsWidget(QWidget):
         progress_values=[]
         for i,(r,judge) in enumerate(display):
             if r["id"] == previous_id: select_row = i
-            progress=self.progress_for_status(r["status"]); progress_values.append(progress)
+            progress=projected_progress(self.progress_for_status(r["status"]), r["id"] in self._completed_ids); progress_values.append(progress)
             icon="✔" if progress==100 else "▶" if r["status"] not in ("未手配","") else "□"
-            vals=[icon,r["process_order"],(additional_label(r)+" / " if r["is_additional"] else "")+r["procurement_type"],r["processing_details"],r["vendor"],r["due_date"] or "",r["issue_date"] or "",r["actual_received_date"] or "",r["status"],judge,r["planned_start_date"] or "",r["requested_due_date"] or "",r["response_due_date"] or "",response_delay(r["requested_due_date"],r["response_due_date"])]
+            vals=[f"{icon} {progress}%",r["process_order"],(additional_label(r)+" / " if r["is_additional"] else "")+r["procurement_type"],r["processing_details"],r["vendor"],r["due_date"] or "",r["issue_date"] or "",r["actual_received_date"] or "",projected_status(r["procurement_type"],r["status"],r["id"] in self._completed_ids),judge,r["planned_start_date"] or "",r["requested_due_date"] or "",r["response_due_date"] or "",response_delay(r["requested_due_date"],r["response_due_date"])]
             for c,v in enumerate(vals):
                 item=QTableWidgetItem(str(v))
                 if r["is_additional"]: item.setToolTip(additional_detail(r))
                 if c==0: item.setData(Qt.UserRole,r["id"])
                 if c in (0,1): item.setTextAlignment(Qt.AlignCenter)
-                if c==8: item.setForeground(_mes_status_qcolor({"未手配":"red","発注済":"darkorange","納入済":"blue","入庫済":"purple","出庫済":"green"}.get(str(v),"black")))
-                if c==9: item.setForeground(_mes_status_qcolor("green" if judge=="正常" else "red" if judge in ("納期超過","目標超過") else "darkorange"))
+                if c==8 and r["status"]=="出庫済":
+                    from assembly_completion import deemed_procurement_history
+                    history=deemed_procurement_history(self.db.conn,r["id"])
+                    if history: item.setToolTip((item.toolTip()+"\n" if item.toolTip() else "")+history)
+                if c==8: item.setForeground(_mes_status_qcolor({"未手配":"red","発注済":"darkorange","手配済":"darkorange","完了":"green","納入済":"blue","検査済":"purple","入庫済":"purple","入庫済（確認）":"purple","出庫準備":"darkorange","出庫済":"green"}.get(str(v),"black")))
+                if c==9: item.setForeground(_mes_status_qcolor("green" if judge in ("正常","完了") else "red" if is_late(judge) or "工程停止" in judge else "darkorange"))
                 self.processes.setItem(i,c,item)
-        all_values=[self.progress_for_status(r["status"]) for r in rows]
-        if any(r["is_additional"] for r in rows): self.part_progress.setFormat("工程状態平均 %p%（完成率ではない）")
-        self.part_progress.setValue(round(sum(all_values)/len(all_values)) if all_values else 0)
+        self._route_progress_rows = rows
+        self._route_progress_covered = covered
+        self._route_progress_started = started_procurement_ids(self.db.conn)
+        self.part_meta.setText(self.part_meta.text() + "\n手配進捗：" + route_progress_text(rows, self._completed_ids, ProgressTreeWidget.STATUS_PROGRESS, self._route_progress_started, covered=covered))
         if self.processes.rowCount(): self.processes.selectRow(select_row)
         self.processes.blockSignals(previous_block)
         self.show_process_detail()
@@ -4030,12 +4158,22 @@ class ProcurementsWidget(QWidget):
     def show_process_detail(self, *_):
         if self.current_bulk_id is not None: return
         pid=self.selected_id(); row=self.db.get_procurement(pid) if pid else None
+        label, summary = selected_route_progress(
+            getattr(self, '_route_progress_rows', []), getattr(self, '_completed_ids', set()),
+            ProgressTreeWidget.STATUS_PROGRESS, getattr(self, '_route_progress_started', set()),
+            selected_id=pid, covered=getattr(self, '_route_progress_covered', False))
+        self.part_progress.setFormat(f"{label} 手配進捗 %p% / {summary.status}" if summary.percent is not None else f"{label} 手配進捗：未確定 / {summary.status}")
+        self.part_progress.setValue(summary.percent if summary.percent is not None else 0)
         if not row:
             for lbl in self.detail_labels.values(): lbl.setText("-")
             return
         full=next((r for r in self.db.list_procurements(row["part_id"]) if r["id"]==pid),None)
-        judge=self.judgement(full) if full else "-"
-        values={"工程":str(row["process_order"]),"区分":row["procurement_type"] or "-","加工内容":row["processing_details"] or "-","発注先":row["vendor"] or "-","納期":row["due_date"] or "-","状態":row["status"] or "-","判定":judge,"備考":row["notes"] or "-", "指示納期":row["requested_due_date"] or "-", "回答納期":row["response_due_date"] or "-", "回答差(日)":response_delay(row["requested_due_date"],row["response_due_date"]) or "-"}
+        judge=self.judgement(full, pid in self._completed_ids) if full else "-"
+        if full:
+            judge=attention_judgement(operation_attention(self.db.conn, pid, date.today()), (judge, "green", judge not in ("完了", "正常")), pid in self._completed_ids)[0]
+        values={"工程":str(row["process_order"]),"区分":row["procurement_type"] or "-","加工内容":row["processing_details"] or "-","発注先":row["vendor"] or "-","納期":row["due_date"] or "-","状態":projected_status(row["procurement_type"],row["status"],pid in self._completed_ids) or "-","判定":judge,"備考":row["notes"] or "-", "指示納期":row["requested_due_date"] or "-", "回答納期":row["response_due_date"] or "-", "回答差(日)":response_delay(row["requested_due_date"],row["response_due_date"]) or "-"}
+        values.update(quantity_labels(self.db.conn, pid))
+        values.update(delivery_labels(self.db.conn, pid))
         for k,v in values.items(): self.detail_labels[k].setText(v)
 
     def import_file(self):
@@ -4598,7 +4736,7 @@ class ProcurementsWidget(QWidget):
         candidates = [(r,c) for r in rows for c in supply_choices(self.db.conn,r['id'])]
         dlg = QDialog(self); dlg.setWindowTitle("製作指示の一括発行"); dlg.resize(1150,600)
         layout = QVBoxLayout(dlg)
-        layout.addWidget(QLabel("発行可能な経路を選択してください。番号と数量は編集できます。不備のある経路は個別発行画面で修正してください。"))
+        layout.addWidget(QLabel("発行可能な経路を選択してください。番号は編集できます。指示数量は手配数量の全数です。不備のある経路は個別発行画面で修正してください。"))
         table = QTableWidget(len(candidates),11); table.setHorizontalHeaderLabels(["発行","製番","組立工程","品番","経路","手配数量","指示済数量","未指示数量","指示数量","製作指示番号","判定・理由"])
         controls=[]
         from uuid import uuid4
@@ -4606,7 +4744,7 @@ class ProcurementsWidget(QWidget):
             check=QCheckBox(); check.setEnabled(not error); check.setChecked(not error); table.setCellWidget(i,0,check)
             for j,value in [(1,r['production_no']),(2,r['assembly_process']),(3,r['part_no']),(4, f"{'追加手配' if k.kind.endswith('additional') else '通常手配'} / ID:{k.route_id or k.source_id}"),(5,source['quantity'] if source else "—"),(6,source['quantity']-remaining if source else "—"),(7,remaining if source else "—"),(10,issue_status(source,remaining,error))]:
                 item=QTableWidgetItem(str(value)); item.setFlags(item.flags() & ~Qt.ItemIsEditable); table.setItem(i,j,item)
-            qty=QSpinBox(); qty.setRange(0,0) if error else qty.setRange(1,max(1,remaining)); qty.setValue(0 if error else remaining); qty.setEnabled(not error); table.setCellWidget(i,8,qty)
+            qty=QSpinBox(); qty.setRange(0,0) if error else qty.setRange(remaining,remaining); qty.setValue(0 if error else remaining); qty.setEnabled(False); table.setCellWidget(i,8,qty)
             number=QLineEdit('' if error else 'WO-'+uuid4().hex[:12].upper()); number.setEnabled(not error); table.setCellWidget(i,9,number)
             controls.append((check,qty,number,k,source))
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents); table.horizontalHeader().setStretchLastSection(True); layout.addWidget(table)
@@ -4647,7 +4785,8 @@ class ProcurementsWidget(QWidget):
         dlg = ProcurementDialog(self.db, row, parent)
         if dlg.exec():
             try:
-                self.db.save_procurement(dlg.data(), pid)
+                notice = self.db.save_procurement(dlg.data(), pid, sync_tree_start=True)
+                if notice: QMessageBox.information(parent, "製作指示連携", notice)
             except (ProcurementConflict, sqlite3.Error) as exc:
                 QMessageBox.warning(parent, "手配工程を更新できません", str(exc)); return
             self.on_change()
@@ -4738,7 +4877,9 @@ class ProcurementsWidget(QWidget):
         if pid is None: return
         dlg=ProcurementDialog(self.db,self.db.get_procurement(pid),self)
         if dlg.exec():
-            try: self.db.save_procurement(dlg.data(),pid)
+            try:
+                notice = self.db.save_procurement(dlg.data(),pid,sync_tree_start=True)
+                if notice: QMessageBox.information(self,"製作指示連携",notice)
             except ProcurementConflict as exc: QMessageBox.warning(self,"手配競合",str(exc)); return
             except sqlite3.IntegrityError: QMessageBox.warning(self,"更新エラー","同じ部品に同じ工程順が登録されています。"); return
             self.on_change()
@@ -4777,7 +4918,7 @@ class ProcurementsWidget(QWidget):
 class ProgressTreeWidget(QWidget):
     """進捗と停止原因を視覚的に追跡するドリルダウン画面。"""
 
-    STATUS_PROGRESS = {"未手配": 0, "発注済": 25, "納入済": 65, "入庫済": 85, "出庫済": 100}
+    STATUS_PROGRESS = STANDARD_PROGRESS
 
     def __init__(self, db: Database, on_change):
         super().__init__(); self.db=db; self.on_change=on_change
@@ -4819,7 +4960,7 @@ class ProgressTreeWidget(QWidget):
         self.detail_cause=QLabel("左側のツリーから生産計画または部品を選択してください。")
         self.detail_cause.setWordWrap(True); self.detail_cause.setTextInteractionFlags(Qt.TextSelectableByMouse); cg.addWidget(self.detail_cause)
         info_box=QGroupBox("選択項目の詳細"); ig=QGridLayout(info_box); self.detail_fields={}
-        for i,key in enumerate(["種別","製番","組立工程","品番","工程順","加工内容","発注先","納期","状態","判定"]):
+        for i,key in enumerate(["種別","製番","組立工程","品番","工程順","加工内容","発注先","納期","状態","判定", *QUANTITY_LABELS, *DELIVERY_LABELS]):
             val=QLabel("-"); val.setWordWrap(True); val.setTextInteractionFlags(Qt.TextSelectableByMouse); self.detail_fields[key]=val
             ig.addWidget(QLabel(key),i,0); ig.addWidget(val,i,1)
         self.edit_btn=_mes_action_button(QPushButton("この手配工程を編集"), "primary"); self.edit_btn.setEnabled(False); self.edit_btn.clicked.connect(self.edit_selected)
@@ -4838,7 +4979,8 @@ class ProgressTreeWidget(QWidget):
     @staticmethod
     def target_date(row): return row["parts_completion_date"] or row["parts_issue_start_date"]
     @classmethod
-    def judgement(cls,row):
+    def judgement(cls,row,completed=False):
+        if completed and row["procurement_type"] == "社内製作": return "完了","green"
         status=row["procurement_status"]
         if not row["procurement_id"]: return "手配なし","darkorange"
         if status=="出庫済": return "完了","green"
@@ -4877,7 +5019,25 @@ class ProgressTreeWidget(QWidget):
         self.refresh()
 
     def refresh(self):
+        selected_item = self.tree.currentItem()
+        selected_procurement = (selected_item.data(0, Qt.UserRole+1)
+            if selected_item is not None and selected_item.data(0, Qt.UserRole) == "procurement" else None)
+        restored_item = None
         rows=self.db.progress_tree_rows(); bulk_orders, covered=bulk_progress_view(self.db.conn)
+        bulk_execution=bulk_execution_index(self.db.conn)
+        from bulk_allocation import allocation_index
+        allocation_counts=allocation_index(self.db.conn)
+        from bulk_issue import issue_index
+        issued_counts=issue_index(self.db.conn)
+        completed_ids = completed_procurement_ids(self.db.conn)
+        part_summaries = part_progress_index(self.db.list_procurements(), completed_ids, self.STATUS_PROGRESS, covered)
+        actual_attention = attention_index(self.db.conn, (r["procurement_id"] for r in rows), date.today())
+        def tree_judgement(row):
+            flags = actual_attention.get(row["procurement_id"])
+            if flags is not None:
+                return attention_judgement(flags, DashboardWidget.procurement_judgement(row), row["procurement_id"] in completed_ids)
+            label, color = self.judgement(row, row["procurement_id"] in completed_ids)
+            return label, color, label in ("納期超過", "目標超過", "未手配", "手配なし", "納期未設定")
         values=sorted({r["production_no"] for r in rows} | {o["number"] for o in bulk_orders}); current=self.production_filter.currentText()
         self.production_filter.blockSignals(True); self.production_filter.clear(); self.production_filter.addItem("すべて"); self.production_filter.addItems(values); self.production_filter.setCurrentText(current if current in values else "すべて"); self.production_filter.blockSignals(False)
         selected=self.production_filter.currentText()
@@ -4890,9 +5050,7 @@ class ProgressTreeWidget(QWidget):
         for row in rows:
             # 一時絞り込みでは問題のある工程だけ残し、正常部品・正常工程を出さない。
             if self._drilldown_order_id is not None:
-                if (row["part_id"] in covered and not row["is_additional"]) or row["procurement_id"] is None or self.judgement(row)[0] not in (
-                    "納期超過", "目標超過", "未手配", "手配なし", "納期未設定"
-                ):
+                if (row["part_id"] in covered and not row["is_additional"]) or row["procurement_id"] is None or not tree_judgement(row)[2]:
                     continue
             oid=row["order_id"]
             if oid not in orders:
@@ -4908,9 +5066,10 @@ class ProgressTreeWidget(QWidget):
                 if not info.get("covered"):
                     info["covered"]=True
                     info["item"].setText(1,"まとめ手配対象")
-                    link=QTreeWidgetItem([f'供給元：{supply["number"]}',"計画登録済み","",supply["due"],"","独立通常手配不可"])
+                    text=bulk_execution_text(supply["number"],supply["quantity"],bulk_execution.get(supply["id"],[]))
+                    link=QTreeWidgetItem([f'供給元：{supply["number"]}',"まとめ手配","",supply["due"],"","引当状況は組立実績で確認"])
                     link.setData(0,Qt.UserRole,"bulk_reference")
-                    link.setData(0,Qt.UserRole+3,{"message":"供給元の計画を参照しています。実績・引当は未確定です。構成元の通常手配は行えません。"})
+                    link.setData(0,Qt.UserRole+3,{"message":text})
                     info["item"].addChild(link)
                 # Preserve visibility of historical individual records, never offer an edit route here.
                 if row["procurement_id"] is not None and not row["is_additional"]:
@@ -4920,38 +5079,53 @@ class ProgressTreeWidget(QWidget):
                     info["item"].addChild(ref)
                 if not row["is_additional"]: continue
             if row["procurement_id"] is None: continue
-            progress=self.procurement_progress(row["procurement_status"]); judge,color=self.judgement(row); problem=judge in ("納期超過","目標超過","未手配","手配なし","納期未設定")
+            progress=projected_progress(self.procurement_progress(row["procurement_status"]), row["procurement_id"] in completed_ids); judge,color,problem=tree_judgement(row)
             total_proc+=1; completed_proc+=progress==100; problem_proc+=problem
             if row["is_additional"]: parts[pid]["has_additional"] = True
+            parts[pid]["progress"].append(progress)
             if mode=="要対応のみ" and not problem: continue
             if mode=="未完了のみ" and progress==100: continue
-            mark="✔" if progress==100 else "⚠" if problem else "▶"
-            item=QTreeWidgetItem([f'      {mark} {row["process_order"]}: {row["processing_details"] or "（内容未設定）"}',f'{row["procurement_type"]} / {row["procurement_status"]}',"",row["procurement_due_date"] or "",row["vendor"] or "",judge])
+            mark="⚠" if problem else "✔" if progress==100 else "▶"
+            description = row["processing_details"] or ("部品購入" if row["procurement_type"] == "部品購入" else "（内容未設定）")
+            item=QTreeWidgetItem([f'      {mark} {row["process_order"]}: {description}',f'{row["procurement_type"]} / {projected_status(row["procurement_type"],row["procurement_status"],row["procurement_id"] in completed_ids)}',"",row["procurement_due_date"] or "",row["vendor"] or "",judge])
             item.setData(0,Qt.UserRole,"procurement"); item.setData(0,Qt.UserRole+1,row["procurement_id"]); item.setData(0,Qt.UserRole+2,pid)
             if row["is_additional"]:
                 item.setText(0, additional_label(row)+" / "+item.text(0).strip())
                 item.setToolTip(0, additional_detail(row))
                 parts[pid]["has_additional"] = True
-            item.setData(0,Qt.UserRole+3,{"production_no":row["production_no"],"assembly_process":row["assembly_process"],"part_no":row["part_no"],"part_name":row["part_name"],"process_order":row["process_order"],"processing_details":row["processing_details"],"vendor":row["vendor"],"due":row["procurement_due_date"],"status":row["procurement_status"],"judge":judge,"progress":progress})
-            item.setForeground(5,_mes_status_qcolor(color)); parts[pid]["item"].addChild(item); self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); parts[pid]["progress"].append(progress)
+            item.setData(0,Qt.UserRole+3,{"manufacturing_completed":row["procurement_id"] in completed_ids,"production_no":row["production_no"],"assembly_process":row["assembly_process"],"part_no":row["part_no"],"part_name":row["part_name"],"process_order":row["process_order"],"processing_details":description,"vendor":row["vendor"],"due":row["procurement_due_date"],"status":projected_status(row["procurement_type"],row["procurement_status"],row["procurement_id"] in completed_ids),"judge":judge,"progress":progress})
+            item.setForeground(5,_mes_status_qcolor(color)); parts[pid]["item"].addChild(item); self.tree.setItemWidget(item,2,self.make_progress_bar(progress))
+            if row["procurement_id"] == selected_procurement:
+                restored_item = item
             if problem: parts[pid]["problems"].append(f'{row["processing_details"] or "工程未設定"}：{judge}（{row["vendor"] or "発注先未設定"}）')
         for pid,info in parts.items():
             item=info["item"]
             if mode!="すべて" and item.childCount()==0: item.parent().removeChild(item); continue
             if info.get("covered"):
-                item.setText(5,"引当未連携" + (f' / 追加工程要対応 {len(info["problems"])}件' if info["problems"] else ""))
+                qty=next((d["quantity"] for d in covered[pid]["demands"] if d["part_id"]==pid),0)
+                allocated=allocation_counts.get(pid,0)
+                issued=issued_counts.get(pid,0)
+                if qty>0 and issued>=qty:
+                    item.setText(1,"通常手配：出庫済")
+                    self.tree.setItemWidget(item,2,self.make_progress_bar(100))
+                item.setText(5,f"引当 {allocated}/{qty}個 / 出庫 {issued}/{qty}個" + (f' / 追加工程要対応 {len(info["problems"])}件' if info["problems"] else ""))
                 orders[info["order_id"]]["problems"].extend(info["problems"])
-                item.setData(0,Qt.UserRole+3,{"message":"まとめ手配からの供給予定です。部品完成を示すものではありません。"})
+                item.setData(0,Qt.UserRole+3,{"message":f"まとめ手配から {allocated}/{qty}個を引当、{issued_counts.get(pid,0)}/{qty}個を出庫済みです。"})
                 orders[info["order_id"]]["progress"].append(0)
                 orders[info["order_id"]]["has_bulk"]=True
                 continue
-            progress=round(sum(info["progress"])/len(info["progress"])) if info["progress"] else 0; item.setData(0,Qt.UserRole+3,{"progress":progress,"problems":info["problems"]})
-            if info.get("has_additional"):
-                item.setText(5, "追加手配あり / 工程状態参照" + (f' / 要対応 {len(info["problems"])}件' if info["problems"] else ""))
+            summary = part_summaries.get(pid) or part_progress([], completed_ids, self.STATUS_PROGRESS)
+            progress = summary.percent
+            item.setText(1, summary.status)
+            if progress is None:
+                item.setText(5, summary.status + (f' / 要対応 {len(info["problems"])}件' if info["problems"] else ""))
+                item.setData(0, Qt.UserRole+3, {"message": "追加手配を含む部品の全体進捗は未確定です。工程別に確認してください。"})
                 orders[info["order_id"]]["has_additional"] = True
             else:
-                self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); item.setText(5,f'要対応 {len(info["problems"])}件' if info["problems"] else ('完了' if progress==100 else '進行中')); item.setForeground(5,_mes_status_qcolor('red' if info["problems"] else 'green' if progress==100 else 'blue'))
-            orders[info["order_id"]]["progress"].append(progress); orders[info["order_id"]]["problems"].extend(info["problems"])
+                item.setData(0,Qt.UserRole+3,{"progress":progress,"problems":info["problems"]})
+                self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); item.setText(5,f'要対応 {len(info["problems"])}件' if info["problems"] else summary.status); item.setForeground(5,_mes_status_qcolor('red' if info["problems"] else 'green' if progress==100 else 'blue'))
+                orders[info["order_id"]]["progress"].append(progress)
+            orders[info["order_id"]]["problems"].extend(info["problems"])
         for oid,info in orders.items():
             item=info["item"]
             if mode!="すべて" and item.childCount()==0:
@@ -4962,24 +5136,35 @@ class ProgressTreeWidget(QWidget):
                 item.setText(5,"追加手配あり / 工程状態参照")
                 continue
             if info.get("has_bulk"):
-                item.setText(5,"まとめ進捗未連携" + (f' / 要対応 {len(info["problems"])}件' if info["problems"] else ""))
-                item.setData(0,Qt.UserRole+3,{"message":"まとめ手配の実績・引当が未連携のため、全体の進捗率は確定できません。\n"+'\n'.join(info["problems"])})
+                item.setText(5,"まとめ手配の引当・出庫を確認" + (f' / 要対応 {len(info["problems"])}件' if info["problems"] else ""))
+                item.setData(0,Qt.UserRole+3,{"message":"まとめ手配の供給元実績と各部品の引当・出庫数を参照できます。全体進捗率は未確定です。\n"+'\n'.join(info["problems"])})
                 continue
             progress=round(sum(info["progress"])/len(info["progress"])) if info["progress"] else 0; item.setData(0,Qt.UserRole+3,{"progress":progress,"problems":info["problems"]})
-            self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); item.setText(5,f'要対応 {len(info["problems"])}件' if info["problems"] else ('完了' if progress==100 else '進行中')); item.setForeground(5,_mes_status_qcolor('red' if info["problems"] else 'green' if progress==100 else 'blue'))
+            self.tree.setItemWidget(item,2,self.make_progress_bar(progress)); item.setText(5,f'要対応 {len(info["problems"])}件' if info["problems"] else ('工程進捗100%（数量・納品別管理）' if progress==100 else '進行中')); item.setForeground(5,_mes_status_qcolor('red' if info["problems"] else 'green' if progress==100 else 'blue'))
         normal_count=self.tree.topLevelItemCount(); bulk_count=0
         if self._drilldown_order_id is None:
             for supply in bulk_orders:
                 if selected not in ("すべて",supply["number"]): continue
-                top=QTreeWidgetItem([f'{supply["number"]}  まとめ手配',"計画登録済み","",supply["due"],"","進捗未連携"])
+                executions=bulk_execution.get(supply["id"],[])
+                execution_text=bulk_execution_text(supply["number"],supply["quantity"],executions)
+                top=QTreeWidgetItem([f'{supply["number"]}  まとめ手配',"製作指示あり" if executions else "計画登録済み","",supply["due"],"","引当状況は組立実績で確認"])
                 top.setData(0,Qt.UserRole,"bulk_reference")
                 top.setData(0,Qt.UserRole+1,-supply["id"])
-                top.setData(0,Qt.UserRole+3,{"message":"独立した供給計画です。工程の実績管理は未接続です。"})
+                top.setData(0,Qt.UserRole+3,{"message":execution_text})
                 self.tree.addTopLevelItem(top); bulk_count+=1
-                part=QTreeWidgetItem([f'{supply["part"]}  {supply["name"]}  ×{supply["quantity"]}',"手配計画","",supply["due"],"","進捗未連携"])
+                part=QTreeWidgetItem([f'{supply["part"]}  {supply["name"]}  ×{supply["quantity"]}',"手配計画","",supply["due"],"","引当状況は組立実績で確認"])
                 part.setData(0,Qt.UserRole,"bulk_reference"); top.addChild(part)
+                for execution in executions:
+                    actual=QTreeWidgetItem([f'製作指示：{execution.number}',f'工程完了 {execution.completed}/{execution.total}',"",supply["due"],"",f'納品 {execution.delivered}個／引当状況は組立実績で確認'])
+                    actual.setData(0,Qt.UserRole,"bulk_reference")
+                    actual.setData(0,Qt.UserRole+3,{"message":bulk_execution_text(supply["number"],supply["quantity"],[execution])})
+                    part.addChild(actual)
+                    for seq,name,state,completed_on in execution.operation_states:
+                        op=QTreeWidgetItem([f'{seq}: {name}',state,"",completed_on or "","","製作指示の実績"])
+                        op.setData(0,Qt.UserRole,"bulk_reference")
+                        actual.addChild(op)
                 for seq,typ,details,vendor,lt,notes in supply["steps"]:
-                    step=QTreeWidgetItem([f'{seq}: {details}',f'{typ} / 参考工程',"","",vendor,"実績未連携"])
+                    step=QTreeWidgetItem([f'{seq}: {details}',f'{typ} / 参考工程',"","",vendor,"計画"])
                     step.setData(0,Qt.UserRole,"bulk_reference")
                     step.setData(0,Qt.UserRole+3,{"message":f'登録時の参考工程。標準LT：{lt}日。実際の発注・加工状態ではありません。\n{notes or ""}'})
                     part.addChild(step)
@@ -4989,13 +5174,19 @@ class ProgressTreeWidget(QWidget):
                     child.setData(0,Qt.UserRole+3,{"message":bulk_addition_detail(addition)})
                     child.setToolTip(0,bulk_addition_detail(addition)); part.addChild(child)
                     for seq,typ,details,vendor,lt,notes in addition['steps']:
-                        step=QTreeWidgetItem([f'{seq}: {details}',f'{typ} / 参考工程',"","",vendor,"実績未連携"])
+                        step=QTreeWidgetItem([f'{seq}: {details}',f'{typ} / 参考工程',"","",vendor,"計画"])
                         step.setData(0,Qt.UserRole,"bulk_reference"); step.setToolTip(0,bulk_addition_detail(addition)); child.addChild(step)
                 for d in supply["demands"]:
-                    demand=QTreeWidgetItem([f'供給対象：{d["number"]} / {d["assembly"]} ×{d["quantity"]}',"供給予定","",d["due"],"","引当未連携"])
+                    demand=QTreeWidgetItem([f'供給対象：{d["number"]} / {d["assembly"]} ×{d["quantity"]}',"供給予定","",d["due"],"",f'引当 {allocation_counts.get(d["part_id"],0)}/{d["quantity"]}個'])
                     demand.setData(0,Qt.UserRole,"bulk_reference"); part.addChild(demand)
-        self.summary.setText(f'表示: 生産計画 {normal_count}件 / まとめ製番 {bulk_count}件 / 個別手配工程 {total_proc}件 / 完了 {completed_proc}件 / 要対応 {problem_proc}件（まとめ進捗未連携）')
-        self.tree.expandToDepth(1); self.apply_search(); self.update_detail()
+        self.summary.setText(f'表示: 生産計画 {normal_count}件 / まとめ製番 {bulk_count}件 / 個別手配工程 {total_proc}件 / 完了 {completed_proc}件 / 要対応 {problem_proc}件（まとめ手配の引当状況は組立実績で確認）')
+        self.tree.expandToDepth(1); self.apply_search()
+        if restored_item is not None and not any(x.isHidden() for x in (restored_item, restored_item.parent(), restored_item.parent().parent())):
+            self.tree.expandItem(restored_item.parent().parent())
+            self.tree.expandItem(restored_item.parent())
+            self.tree.setCurrentItem(restored_item)
+            self.tree.scrollToItem(restored_item)
+        self.update_detail()
 
     def focus_supply(self, key: int) -> bool:
         """Show the exact demand or consolidated supply, including all its steps."""
@@ -5118,18 +5309,25 @@ class ProgressTreeWidget(QWidget):
             self.detail_title.setText('項目を選択してください'); self.detail_progress.setFormat('進捗 %p%'); self.detail_progress.setValue(0); self.detail_status.setText('-'); self.detail_cause.setText('左側のツリーから生産計画または部品を選択してください。'); return
         kind=item.data(0,Qt.UserRole); data=item.data(0,Qt.UserRole+3) or {}; progress=int(data.get('progress',0))
         if kind=='bulk_reference' or 'message' in data:
-            self.detail_title.setText(item.text(0)); self.detail_progress.setValue(0); self.detail_progress.setFormat('進捗未連携'); self.detail_status.setText(item.text(5) or item.text(1)); self.detail_cause.setText(data.get('message','供給計画の参照情報です。実績・引当は未確定です。')); return
+            self.detail_title.setText(item.text(0)); self.detail_progress.setValue(0); self.detail_progress.setFormat('進捗未確定'); self.detail_status.setText(item.text(5) or item.text(1)); self.detail_cause.setText(data.get('message','供給計画の参照情報です。実績・引当は未確定です。')); return
         self.detail_progress.setFormat('進捗 %p%')
         self.detail_progress.setValue(progress); self.detail_fields['種別'].setText({'order':'生産計画','part':'部品','procurement':'手配工程'}.get(kind,'-'))
         if kind=='procurement':
             self.detail_title.setText(f'{data.get("part_name","")} / {data.get("processing_details","")}'); self.detail_status.setText(f'{data.get("judge","-")} － {data.get("status","-")}')
             self.detail_cause.setText('この工程が現在の停止点です。発注先、納期、ステータスを確認し、必要なら下のボタンから更新してください。' if data.get('judge') not in ('完了','進行中') else '工程は進行中です。次工程へ渡せる状態か確認してください。')
+            if data.get('manufacturing_completed'):
+                self.detail_cause.setText('製作指示の工程完了を参照しています。納品・入庫・良品数量は別の業務情報です。')
+            investigation = investigation_text(self.db.conn, item.data(0, Qt.UserRole+1), date.today())
+            if investigation:
+                self.detail_cause.setText(investigation)
             mapping={'製番':'production_no','組立工程':'assembly_process','品番':'part_no','工程順':'process_order','加工内容':'processing_details','発注先':'vendor','納期':'due','状態':'status','判定':'judge'}
             for label,key in mapping.items(): self.detail_fields[label].setText(str(data.get(key) or '-'))
+            for label, value in {**quantity_labels(self.db.conn, item.data(0, Qt.UserRole+1)), **delivery_labels(self.db.conn, item.data(0, Qt.UserRole+1))}.items():
+                self.detail_fields[label].setText(value)
             self.edit_btn.setEnabled(True)
         else:
             self.detail_title.setText(item.text(0).replace('▾','').strip()); problems=data.get('problems',[]); self.detail_status.setText(item.text(5) or '進行中')
-            self.detail_cause.setText('\n'.join(f'• {p}' for p in problems[:8]) if problems else ('すべての工程が完了しています。' if progress==100 else '重大な遅延判定はありません。未完了工程を順に確認してください。'))
+            self.detail_cause.setText('\n'.join(f'• {p}' for p in problems[:8]) if problems else ('工程進捗は100%です。数量・納品・引当は別途確認してください。' if progress==100 else '重大な遅延判定はありません。未完了工程を順に確認してください。'))
             if kind=='order':
                 parts=item.text(0).replace('▾','').strip().split(); self.detail_fields['製番'].setText(parts[0] if parts else '-'); self.detail_fields['組立工程'].setText(parts[1] if len(parts)>1 else '-')
             elif kind=='part':
@@ -5145,9 +5343,11 @@ class ProgressTreeWidget(QWidget):
         if not row:return
         if not row["is_additional"] and row["part_id"] in bulk_progress_view(self.db.conn)[1]:
             QMessageBox.information(self,"まとめ手配対象","供給元のまとめ手配を確認してください。"); return
-        dlg=ProcurementDialog(self.db,row,self)
+        dlg=ProcurementDialog(self.db,row,self,tree_edit=True)
         if dlg.exec():
-            try:self.db.save_procurement(dlg.data(),pid)
+            try:
+                notice = self.db.save_procurement(dlg.data(),pid,sync_tree_start=True)
+                if notice: QMessageBox.information(self,"製作指示連携",notice)
             except ProcurementConflict as exc: QMessageBox.warning(self,"手配競合",str(exc)); return
             except sqlite3.IntegrityError: QMessageBox.warning(self,"更新エラー","同じ部品に同じ工程順が登録されています。"); return
             self.on_change()
@@ -5161,7 +5361,7 @@ class RouteMasterStepDialog(QDialog):
         self.original_type = row["procurement_type"] if row is not None else None
         self.original_details = row["processing_details"] if row is not None else None
         self.kind=QComboBox()
-        for label, value in edit_choices(self.original_type):
+        for label, value in edit_choices(self.original_type, db.master_values("procurement_type")):
             self.kind.addItem(label, value)
         self.kind.setCurrentIndex(max(0, self.kind.findData(self.original_type or "")))
         self.details=QComboBox(); self.details.addItem(""); self.details.addItems(db.master_values("processing_details")); self.details.setEditable(True)
@@ -5216,6 +5416,11 @@ class ChoiceMasterDialog(QDialog):
         if row:
             self.value.setText(row["value"]); self.order.setValue(row["sort_order"])
             if is_status and row["progress_percent"] is not None:self.progress.setValue(row["progress_percent"])
+            from common_progress_master import STANDARD_STATUSES, STATUS_PROGRESS, PROCUREMENT_TYPES
+            if (row["category"]=="status" and row["value"] in (*STANDARD_STATUSES,*STATUS_PROGRESS)) or (row["category"]=="procurement_type" and row["value"] in PROCUREMENT_TYPES):
+                self.value.setReadOnly(True)
+                self.progress.setEnabled(False)
+                if row["value"]=="着手中": self.progress.setSpecialValueText("工程進捗に連動")
     def data(self): return self.value.text().strip(),self.order.value(),self.progress.value() if self.is_status else None
 
 
@@ -5236,7 +5441,11 @@ class CommonMastersWidget(QWidget):
         for text,slot in (("追加",lambda _=False,c=category:self.add_choice(c)),("編集",lambda _=False,c=category:self.edit_choice(c)),("削除",lambda _=False,c=category:self.delete_choice(c)),("Excel貼り付け",lambda _=False,c=category:self.paste_choices(c))):
             kind = "danger" if "削除" in text else "primary" if "追加" in text or "登録" in text else "normal"
             b=_mes_action_button(QPushButton(text), kind); b.clicked.connect(slot); bar.addWidget(b)
-        bar.addStretch(); lay.addLayout(bar); cols=["名称","表示順"]+(["進捗率"] if is_status else []); table=QTableWidget(0,len(cols)); table.setHorizontalHeaderLabels(cols); table.setSelectionBehavior(QTableWidget.SelectRows); table.setSelectionMode(QTableWidget.SingleSelection); table.horizontalHeader().setStretchLastSection(True); table.doubleClicked.connect(lambda _idx,c=category:self.edit_choice(c)); lay.addWidget(table); self.tables[category]=table; self.tabs.addTab(page,label)
+        bar.addStretch(); lay.addLayout(bar)
+        if category in ("status","procurement_type"):
+            hint=QLabel("標準ステータス・進捗率は業務ルールで固定。着手中は工程進捗から算出します。旧名称は過去データ用です。" if is_status else "新規手配・加工工程は標準3区分を使用します。旧区分は過去データ用です。標準値は表示順のみ変更できます。")
+            hint.setWordWrap(True); lay.addWidget(hint)
+        cols=["名称","表示順"]+(["進捗率"] if is_status else []); table=QTableWidget(0,len(cols)); table.setHorizontalHeaderLabels(cols); table.setSelectionBehavior(QTableWidget.SelectRows); table.setSelectionMode(QTableWidget.SingleSelection); table.horizontalHeader().setStretchLastSection(True); table.doubleClicked.connect(lambda _idx,c=category:self.edit_choice(c)); lay.addWidget(table); self.tables[category]=table; self.tabs.addTab(page,label)
     def selected_id(self,table):
         items=table.selectedItems(); return items[0].data(Qt.UserRole) if items else None
     def refresh(self):
@@ -5249,7 +5458,7 @@ class CommonMastersWidget(QWidget):
         for category,(label,is_status) in self.INFO.items():
             rows=self.db.list_choice_master(category); table=self.tables[category]; table.setRowCount(len(rows))
             for i,r in enumerate(rows):
-                vals=[r["value"],r["sort_order"]]+([r["progress_percent"] if r["progress_percent"] is not None else 0] if is_status else [])
+                vals=[r["value"],r["sort_order"]]+([r["progress_percent"] if r["progress_percent"] is not None else ("25～69（変動）" if r["value"]=="着手中" else "—")] if is_status else [])
                 for c,v in enumerate(vals):
                     item=QTableWidgetItem(str(v));
                     if c==0:item.setData(Qt.UserRole,r["id"])
@@ -5305,7 +5514,10 @@ class CommonMastersWidget(QWidget):
             self.on_change()
     def delete_choice(self,category):
         iid=self.selected_id(self.tables[category])
-        if iid and QMessageBox.question(self,"削除確認","選択したマスタ値を削除しますか？既存データは変更されません。")==QMessageBox.Yes:self.db.delete_choice_master(iid);self.on_change()
+        if iid and QMessageBox.question(self,"削除確認","選択したマスタ値を削除しますか？既存データは変更されません。")==QMessageBox.Yes:
+            try: self.db.delete_choice_master(iid)
+            except ValueError as exc: QMessageBox.warning(self,"削除エラー",str(exc)); return
+            self.on_change()
     def paste_choices(self,category):
         text=QApplication.clipboard().text().strip()
         if not text:QMessageBox.information(self,"貼り付け","クリップボードにデータがありません。");return
@@ -5345,7 +5557,7 @@ class MastersWidget(QWidget):
         self.master_table=QTableWidget(0,4); self.master_table.setHorizontalHeaderLabels(["品番","工程マスタ名","工程数","備考"]); self.master_table.setSelectionBehavior(QTableWidget.SelectRows); self.master_table.setSelectionMode(QTableWidget.SingleSelection); self.master_table.horizontalHeader().setStretchLastSection(True)
         self.step_table=QTableWidget(0,7); self.step_table.setHorizontalHeaderLabels(["工程順","手配区分","製作工程","標準発注先・作業区","標準LT（日）","備考",""]); self.step_table.setSelectionBehavior(QTableWidget.SelectRows); self.step_table.setSelectionMode(QTableWidget.SingleSelection); self.step_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents); self.step_table.horizontalHeader().setStretchLastSection(True)
         split.addWidget(self.master_table); split.addWidget(self.step_table); split.setStretchFactor(0,2); split.setStretchFactor(1,4); layout.addWidget(split, 1)
-        self.tabs.addTab(route,"品番別 持ち回り工程")
+        self.tabs.addTab(route,"加工工程マスタ")
         self.assembly_masters = AssemblyMastersWidget(self.db, self.on_change)
         self.tabs.addTab(self.assembly_masters, "組立工程マスタ")
         self.common_masters=CommonMastersWidget(self.db,self.on_change); self.tabs.addTab(self.common_masters,"共通マスタ編集")
@@ -5590,8 +5802,8 @@ class WorkOrdersWidget(QWidget):
         layout = QVBoxLayout(self)
         explanation = QLabel(
             "手配連携または独立した製作指示と工程実績を管理します。"
-            "既存の『加工実績』タブ（製番別部品）や手配状況は変更しません。"
-            "工程ごとの数量実績は追記できます。再加工・検査・入庫・製番引当は未対応です。")
+            "旧『加工実績』タブ（製番別部品）とは別管理です。分割指示の2件目以降は手動フォローが必要です。"
+            "工程ごとの数量実績は追記できます。再加工・検査・入庫は未対応です。まとめ手配の引当は組立実績で管理します。")
         explanation.setWordWrap(True)
         explanation.setStyleSheet("font-size:11px; padding:3px 2px;")
         layout.addWidget(explanation)
@@ -5613,9 +5825,25 @@ class WorkOrdersWidget(QWidget):
         actions.addWidget(reload_button)
         actions.addStretch(1)
         layout.addLayout(actions)
-        self.table = QTableWidget(0, 6)
+        search_layout = QHBoxLayout()
+        self.order_search = QLineEdit()
+        self.order_search.setPlaceholderText("製作指示番号・指示元製番・品番・品名（空白区切りでAND検索）")
+        self.order_search.setClearButtonEnabled(True)
+        search_layout.addWidget(self.order_search, 1)
+        search_button = QPushButton("検索")
+        search_button.clicked.connect(self.refresh)
+        search_layout.addWidget(search_button)
+        clear_button = QPushButton("解除")
+        clear_button.clicked.connect(self.clear_order_search)
+        search_layout.addWidget(clear_button)
+        self.order_search_count = QLabel()
+        search_layout.addWidget(self.order_search_count)
+        layout.addLayout(search_layout)
+        self.order_search.returnPressed.connect(self.refresh)
+        self.order_search.textChanged.connect(self.refresh)
+        self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
-            ["製作指示番号", "品番", "指示数量", "必要日", "工程ルートID", "備考"])
+            ["製作指示番号", "指示元製番", "品番", "指示数量", "必要日", "工程ルートID", "備考"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -5624,10 +5852,10 @@ class WorkOrdersWidget(QWidget):
         self.table.itemSelectionChanged.connect(self.refresh_operations)
         layout.addWidget(self.table, 1)
         layout.addWidget(QLabel("工程別実績一覧（処理・良品・不良はそれぞれ累計数量）"))
-        self.operation_table = QTableWidget(0, 13)
+        self.operation_table = QTableWidget(0, 15)
         self.operation_table.setHorizontalHeaderLabels(
             ["工程順", "作業内容", "担当区分", "担当部署／発注先", "工程状態",
-             "着手可否", "完了日", "着手予定日", "完成予定日", "処理累計", "良品累計", "不良累計", "次工程引渡累計"])
+             "着手可否", "完了日", "着手予定日", "完成予定日", "処理累計", "良品累計", "不良累計", "次工程引渡累計", "連携区分", "工程進捗"])
         self.operation_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.operation_table.setSelectionMode(QTableWidget.SingleSelection)
         self.operation_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -5715,6 +5943,12 @@ class WorkOrdersWidget(QWidget):
         layout.addWidget(delivery_note)
         self.delivery_summary_label = QLabel("製作指示を選択してください")
         layout.addWidget(self.delivery_summary_label)
+        self.logistics_summary_label = QLabel("物流状態：－")
+        self.logistics_summary_label.setWordWrap(True)
+        layout.addWidget(self.logistics_summary_label)
+        logistics_btn = _mes_action_button(QPushButton("納入・検査／検品・入庫・出庫状態を変更…"), "primary")
+        logistics_btn.clicked.connect(self.change_logistics_stage)
+        layout.addWidget(logistics_btn, 0, Qt.AlignLeft)
         delivery_actions = QHBoxLayout()
         add_delivery_btn = _mes_action_button(QPushButton("＋ 納品実績を登録"), "primary")
         add_delivery_btn.clicked.connect(self.add_delivery_record)
@@ -5809,12 +6043,12 @@ class WorkOrdersWidget(QWidget):
         try:
             limit = quantity_limit(self.db.conn,oid)
             limit_text = ("独立登録：手配元未接続のため手配数量上限なし" if limit is None
-                          else f"この指示の数量上限：{limit} 個（他の指示済み数量を除く）")
+                          else "手配連携済み：指示数量は固定です。必要に応じて取消・再発行してください。")
         except ValueError as exc:
             limit = row[1]; limit_error = True
             limit_text = f"手配元を確認できません：{exc}。数量変更のみ保護します。"
         qty.setRange(1, max(row[1], 999999999 if limit is None else limit))
-        qty.setValue(row[1]); qty.setEnabled(not progressed and not limit_error)
+        qty.setValue(row[1]); qty.setEnabled(not progressed and not limit_error and limit is None)
         if limit is not None and row[1] > limit and not limit_error:
             limit_text += "。現在の指示が上限を超過しています。変更時は上限以下にしてください。"
         if progressed:
@@ -5886,23 +6120,33 @@ class WorkOrdersWidget(QWidget):
 
     def refresh(self):
         selected = self.selected_order_id()
-        rows = list_work_orders(self.db.conn)
+        all_rows = list_work_orders(self.db.conn)
+        source_labels = source_production_labels(self.db.conn)
+        rows = filter_work_orders(all_rows, source_labels, source_part_names(self.db.conn), self.order_search.text())
+        self.order_search_count.setText(f"{len(rows)} / {len(all_rows)}件")
         self.table.blockSignals(True)
+        self.table.clearSelection()
         self.table.setRowCount(len(rows))
         selected_row = None
         for i, row in enumerate(rows):
-            for j, value in enumerate((row[1], row[2], row[3], row[4] or "", row[5], row[6])):
+            for j, value in enumerate((row[1], source_labels[row[0]], row[2], row[3], row[4] or "", row[5], row[6])):
                 cell = QTableWidgetItem(str(value))
                 cell.setData(Qt.UserRole, row[0])
+                if j == 1:
+                    cell.setToolTip(str(value))
                 self.table.setItem(i, j, cell)
             if row[0] == selected:
                 selected_row = i
         if selected_row is not None:
             self.table.selectRow(selected_row)
-        elif rows:
+        elif rows and selected is None and not self.order_search.text().strip():
             self.table.selectRow(0)
         self.table.blockSignals(False)
         self.refresh_operations()
+
+    def clear_order_search(self):
+        self.order_search.clear()
+        self.refresh()
 
     def refresh_operations(self):
         order_id = self.selected_order_id()
@@ -5923,17 +6167,23 @@ class WorkOrdersWidget(QWidget):
             processed, good, defective = quantity_totals(self.db.conn, step[0])
             planned = self.db.conn.execute('SELECT planned_quantity FROM mes_work_orders WHERE id=?', (order_id,)).fetchone()[0]
             visible_state = operation_display_state(self.db.conn, step[0], step[6], planned)
+            from progress_inferred_completion import inference_label
+            inferred_note = inference_label(self.db.conn, "completion", step[0]) if step[6] == "完了" else ""
             dates = self.db.conn.execute(
                 'SELECT planned_start_date, planned_finish_date FROM mes_work_order_operations WHERE id=?',
                 (step[0],)).fetchone()
             values = (str(step[2]), step[3], step[4], step[5], visible_state,
                       ready_label, step[7] or "", dates[0] or "", dates[1] or "",
-                      str(processed), str(good), str(defective), str(handoff_total(self.db.conn, step[0])))
+                      str(processed), str(good), str(defective), str(handoff_total(self.db.conn, step[0])),
+                      split_label(self.db.conn, step[0]), "100%" if step[6] == "完了" else "—")
             for j, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 cell.setData(Qt.UserRole, step[0])
-                if j >= 9:
+                if 9 <= j <= 12:
                     cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if inferred_note and j == 6:
+                    cell.setText(value + "（見なし履歴あり）")
+                    cell.setToolTip(inferred_note)
                 self.operation_table.setItem(i, j, cell)
             if step[0] == previous_step_id:
                 selected_row = i
@@ -5962,26 +6212,48 @@ class WorkOrdersWidget(QWidget):
             f"／次工程へ引渡済 {handoff_total(self.db.conn, step_id)} 個"
             f"／前工程から受領済 {received_total(self.db.conn, step_id)} 個"
             "  ※不良数は補充必要数ではありません" + warning)
+        from progress_inferred_completion import inference_label
         for i, record in enumerate(list_quantity_records(self.db.conn, step_id)):
             self.quantity_table.insertRow(i)
             for j, value in enumerate(record[2:6]):
                 cell = QTableWidgetItem(str(value))
                 cell.setData(Qt.UserRole, record[0])
+                note = inference_label(self.db.conn, "quantity", record[0])
+                if note:
+                    cell.setToolTip(note)
+                    if j == 0: cell.setText(str(value) + "（見なし）")
                 self.quantity_table.setItem(i, j, cell)
         for i, record in enumerate(list_handoffs(self.db.conn, step_id)):
             self.handoff_table.insertRow(i)
             for j, value in enumerate((record[1], str(record[2]))):
                 cell = QTableWidgetItem(value)
                 cell.setData(Qt.UserRole, record[0])
+                note = inference_label(self.db.conn, "handoff", record[0])
+                if note:
+                    cell.setToolTip(note)
+                    if j == 0: cell.setText(str(value) + "（見なし）")
                 self.handoff_table.setItem(i, j, cell)
 
     def refresh_deliveries(self):
         order_id = self.selected_order_id()
         self.delivery_table.setRowCount(0)
+        self.logistics_summary_label.setText("物流状態：－")
         if order_id is None:
             self.delivery_summary_label.setText("製作指示を選択してください")
             return
         summary = delivery_summary(self.db.conn, order_id)
+        try:
+            p = final_procurement(self.db.conn, order_id)
+            state = canonical_stage(p["status"])
+            if state in LOGISTICS_STAGES:
+                earlier = LOGISTICS_STAGES[:LOGISTICS_STAGES.index(state)]
+                text = f"物流状態：{logistics_label(state)}　手配進捗 {LOGISTICS_PERCENT[state]}%"
+                if earlier: text += "　／　前段階済み（見なしを含む）：" + "・".join(map(logistics_label,earlier))
+            else:
+                text = "物流状態：納入前（工程・納品実績を確認）"
+            self.logistics_summary_label.setText(text)
+        except ProcurementConflict:
+            self.logistics_summary_label.setText("物流状態：未連携")
         self.delivery_summary_label.setText(
             f"納品状態：{summary['status']}　指示 {summary['planned']} 個／"
             f"最終工程良品 {summary['final_good']} 個／納品済 {summary['delivered']} 個／"
@@ -5993,6 +6265,33 @@ class WorkOrdersWidget(QWidget):
                 item.setData(Qt.UserRole, record[0])
                 self.delivery_table.setItem(i, j, item)
 
+    def change_logistics_stage(self):
+        wid = self.selected_order_id()
+        if wid is None:
+            return
+        try:
+            p = final_procurement(self.db.conn, wid)
+            states = ("発注済",) + LOGISTICS_STAGES
+            old = p["status"]
+            current = canonical_stage(old)
+            if current not in states:
+                raise ProcurementConflict("旧状態・未手配は対象外です。")
+            mode = getattr(self.db, "admin_mode", None)
+            choices = states if getattr(mode,"enabled",False) else states[states.index(current):]
+            labels = ["着手中・納入待ち" if x=="発注済" else logistics_label(x) for x in choices]
+            value, ok = QInputDialog.getItem(self,"物流状態","状態（途中段階は見なし済み）",labels,choices.index(current),False)
+            if not ok: return
+            target = choices[labels.index(value)]
+            if target == current: return
+            if QMessageBox.question(self,"物流状態の確認",f"{logistics_label(old)} → {value}\n数量・日付実績は変更しません。状態を更新しますか？",QMessageBox.Yes | QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                return
+            with self.db.conn:
+                self.db.conn.execute("BEGIN IMMEDIATE")
+                set_stage(self.db.conn,p["id"],target,expected=old,mode=mode)
+        except (ProcurementConflict, sqlite3.Error) as exc:
+            QMessageBox.warning(self,"物流状態",str(exc)); return
+        self.on_change()
+
     def add_delivery_record(self):
         order_id = self.selected_order_id()
         if order_id is None:
@@ -6000,18 +6299,22 @@ class WorkOrdersWidget(QWidget):
             return
         day, ok = QInputDialog.getText(self, "納品実績", "納品日（YYYY-MM-DD）", text=date.today().isoformat())
         if not ok: return
-        qty, ok = QInputDialog.getInt(self, "納品実績", "今回の納品数量", 1, 1, 999999999, 1)
+        facts=delivery_summary(self.db.conn,order_id)
+        available=max(0,min(facts["planned"],facts["final_good"])-facts["delivered"])
+        if not available:
+            QMessageBox.information(self,"納品実績","納品可能な良品がありません。数量実績を確認してください。"); return
+        qty, ok = QInputDialog.getInt(self, "納品実績", "今回の納品数量", available, 1, available, 1)
         if not ok: return
         if QMessageBox.question(self, "納品実績の確認",
-                f"{day} に {qty} 個を納品・引渡した記録を追加します。登録しますか？",
+                f"{day} に {qty} 個を納品・引渡した記録を追加します。\n全工程完了かつ全良品納品時は納入済に更新します。登録しますか？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
-            register_delivery(self.db.conn, order_id, day, qty)
+            register_delivery(self.db.conn, order_id, day, qty, close_when_complete=True)
         except WorkOrderDeliveryError as exc:
             QMessageBox.warning(self, "納品実績", str(exc))
             return
-        self.refresh_deliveries()
+        self.on_change()
 
     def selected_delivery_record(self):
         order_id = self.selected_order_id()
@@ -6037,10 +6340,10 @@ class WorkOrdersWidget(QWidget):
             return
         try:
             changed = update_delivery(self.db.conn, old[0], day, qty)
-        except WorkOrderDeliveryError as exc:
+        except (WorkOrderDeliveryError, sqlite3.Error) as exc:
             QMessageBox.warning(self, "納品実績の修正", str(exc))
             return
-        self.refresh_deliveries()
+        self.on_change()
         if changed:
             QMessageBox.information(self, "納品実績の修正", "修正しました。変更履歴を保存しています")
 
@@ -6056,10 +6359,10 @@ class WorkOrdersWidget(QWidget):
             return
         try:
             delete_delivery(self.db.conn, old[0])
-        except WorkOrderDeliveryError as exc:
+        except (WorkOrderDeliveryError, sqlite3.Error) as exc:
             QMessageBox.warning(self, "納品実績の削除", str(exc))
             return
-        self.refresh_deliveries()
+        self.on_change()
         QMessageBox.information(self, "納品実績の削除", "実績を削除しました（履歴は保存）")
 
     def edit_quantity_record(self):
@@ -6090,7 +6393,7 @@ class WorkOrdersWidget(QWidget):
         except WorkOrderQuantityError as exc:
             QMessageBox.warning(self, "数量実績の修正", str(exc))
             return
-        self.refresh_operations()
+        self.on_change()
         if changed:
             QMessageBox.information(self, "数量実績の修正", "実績を修正しました。訂正前の値は履歴に保存されています")
 
@@ -6119,28 +6422,39 @@ class WorkOrdersWidget(QWidget):
         except WorkOrderQuantityError as exc:
             QMessageBox.warning(self, "数量実績の削除", str(exc))
             return
-        self.refresh_operations()
+        self.on_change()
         QMessageBox.information(self, "数量実績の削除", "実績を削除しました。原票と削除履歴は保存されています")
 
     def add_quantity_record(self):
-        step_id = self.selected_operation_id()
+        return self._register_quantity_for_operation(self.selected_operation_id())
+
+    def _register_quantity_for_operation(self, step_id, *, collect_only=False, default_day=None, quantity_limit=None):
         if step_id is None:
             QMessageBox.warning(self, "数量実績", "工程を選択してください")
-            return
+            return False
         dialog = QDialog(self)
         dialog.setWindowTitle("数量実績・工程間引渡の一体登録")
         form = QFormLayout(dialog)
         day_edit = QDateEdit(QDate.currentDate())
+        if default_day:
+            day_edit.setDate(QDate.fromString(default_day, "yyyy-MM-dd"))
         day_edit.setCalendarPopup(True)
         day_edit.setDisplayFormat("yyyy-MM-dd")
         form.addRow("実績日", day_edit)
-        limit = max(0, available_input_quantity(self.db.conn, step_id))
+        limit = max(0, available_input_quantity(self.db.conn, step_id) if quantity_limit is None else quantity_limit)
+        if limit <= 0:
+            QMessageBox.warning(self, "数量実績", "追加処理できる投入数量がありません。前工程の引渡・実績を確認してください。")
+            return False
         processed_input = QSpinBox()
         processed_input.setRange(1, max(1, limit))
         good_input = QSpinBox()
         good_input.setRange(0, max(1, limit))
-        good_input.setValue(1)
-        processed_input.valueChanged.connect(lambda qty: (good_input.setMaximum(qty), good_input.setValue(min(good_input.value(), qty))))
+        processed_input.setValue(limit)
+        good_input.setValue(limit)
+        def adjust_good(qty):
+            good_input.setMaximum(qty)
+            good_input.setValue(qty)
+        processed_input.valueChanged.connect(adjust_good)
         form.addRow("今回の処理数量", processed_input)
         form.addRow("今回の良品数量", good_input)
         bad_label = QLabel("0 個")
@@ -6156,13 +6470,17 @@ class WorkOrdersWidget(QWidget):
             prior_good = quantity_totals(self.db.conn, step_id)[1] - handoff_total(self.db.conn, step_id)
             handoff_check = QCheckBox("今回の登録と同時に次工程へ引き渡す")
             handoff_input = QSpinBox()
-            handoff_input.setRange(1, max(1, prior_good + good_input.value()))
-            handoff_input.setEnabled(False)
+            handoff_input.setRange(0, max(0, prior_good + good_input.value()))
+            handoff_input.setValue(handoff_input.maximum())
+            handoff_check.setChecked(True)
             handoff_check.toggled.connect(handoff_input.setEnabled)
-            good_input.valueChanged.connect(lambda qty: handoff_input.setMaximum(max(1, prior_good + qty)))
+            def adjust_handoff(qty):
+                handoff_input.setMaximum(max(0, prior_good + qty))
+                handoff_input.setValue(handoff_input.maximum())
+            good_input.valueChanged.connect(adjust_handoff)
             form.addRow(handoff_check)
             form.addRow("今回の引渡数量", handoff_input)
-            form.addRow(QLabel("※完成と引渡は別の実績です。引渡しない場合はチェックを外します。"))
+            form.addRow(QLabel("※完成と引渡は別の実績です。引渡0個の場合は引渡実績を作成しません。"))
         else:
             form.addRow(QLabel("※最終工程の成果物引渡は、納品実績から登録してください。"))
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -6170,7 +6488,7 @@ class WorkOrdersWidget(QWidget):
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() != QDialog.Accepted:
-            return
+            return False
         day = day_edit.date().toString("yyyy-MM-dd")
         processed = processed_input.value()
         good = good_input.value()
@@ -6181,13 +6499,16 @@ class WorkOrdersWidget(QWidget):
             msg += f"\n次工程へ同時引渡：{handing}個"
         if QMessageBox.question(self, "数量実績の確認", msg + "\n登録しますか？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
+            return False
+        if collect_only:
+            return (day, processed, good, defective, handing)
         try:
             register_quantity_record(self.db.conn, step_id, day, processed, good, defective, handing)
         except (WorkOrderQuantityError, WorkOrderHandoffError) as exc:
             QMessageBox.warning(self, "数量実績", str(exc))
-            return
-        self.refresh_operations()
+            return False
+        self.on_change()
+        return True
 
     def selected_handoff_record(self):
         step_id = self.selected_operation_id()
@@ -6215,7 +6536,7 @@ class WorkOrdersWidget(QWidget):
         except WorkOrderHandoffError as exc:
             QMessageBox.warning(self, "工程間引渡の修正", str(exc))
             return
-        self.refresh_operations()
+        self.on_change()
 
     def delete_handoff_record(self):
         old = self.selected_handoff_record()
@@ -6232,7 +6553,7 @@ class WorkOrdersWidget(QWidget):
         except WorkOrderHandoffError as exc:
             QMessageBox.warning(self, "工程間引渡の削除", str(exc))
             return
-        self.refresh_operations()
+        self.on_change()
 
     def add_handoff_record(self):
         step_id = self.selected_operation_id()
@@ -6253,7 +6574,7 @@ class WorkOrdersWidget(QWidget):
         except WorkOrderHandoffError as exc:
             QMessageBox.warning(self, "工程間引渡", str(exc))
             return
-        self.refresh_operations()
+        self.on_change()
 
     def add_operation(self):
         order_id = self.selected_order_id()
@@ -6284,15 +6605,71 @@ class WorkOrdersWidget(QWidget):
             return
         state, ok = QInputDialog.getItem(self, "工程状態", "作業状態（分納は工程間引渡実績から表示）", list(STATES), 0, False)
         if not ok: return
+        current = self.db.conn.execute("SELECT work_state FROM mes_work_order_operations WHERE id=?", (step_id,)).fetchone()[0]
         completed_on = None
         if state == "完了":
             completed_on, ok = QInputDialog.getText(self, "工程完了日", "実績日（YYYY-MM-DD）", text=date.today().isoformat())
             if not ok: return
+            if current == "未着手":
+                from progress_direct_completion import complete_unstarted_operation
+                from progress_inferred_completion import completion_limit, plan_inference
+                actual_limit = max(0, available_input_quantity(self.db.conn, step_id))
+                inferred_limit = completion_limit(self.db.conn, step_id)
+                use_inference = False
+                if inferred_limit > actual_limit:
+                    answer = QMessageBox.question(self, "前工程の見なし補完", f"現在の受取から処理可能：{actual_limit}個\n前工程の不足実績を見なし補完して最大{inferred_limit}個まで報告しますか？\n既存の実績は変更しません。", QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.No)
+                    if answer == QMessageBox.Cancel:
+                        return
+                    use_inference = answer == QMessageBox.Yes
+                if not use_inference and not order_operation_can_start(self.db.conn, step_id):
+                    QMessageBox.warning(self, "工程完了", "前工程からの引渡実績と処理可能数量が必要です。")
+                    return
+                actual = self._register_quantity_for_operation(step_id, collect_only=True, default_day=completed_on, quantity_limit=inferred_limit if use_inference else None)
+                if not actual:
+                    return
+                try:
+                    plan = plan_inference(self.db.conn, step_id, actual[1], actual[0]) if use_inference else None
+                    detail = ""
+                    if plan:
+                        detail = "\n\n前工程の見なし補完（報告日を記録・実際の日付は未確認）：\n" + "\n".join(f"工程{x.sequence} {x.name}：処理・良品 +{x.process}個／引渡 +{x.handoff}個" + ("／完了" if x.complete else "") for x in plan)
+                    if QMessageBox.question(self, "工程完了確認", "着手済みとみなし、入力した数量実績と工程完了を一括登録しますか？" + detail, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                        return
+                    complete_unstarted_operation(self.db.conn, step_id, completed_on, actual, mode=getattr(self.db,"admin_mode",None), inference_plan=plan)
+                except (WorkOrderOperationError, WorkOrderQuantityError, WorkOrderHandoffError) as exc:
+                    QMessageBox.warning(self, "工程完了", str(exc)); return
+                self.on_change()
+                return
+            processed, good, defective = quantity_totals(self.db.conn, step_id)
+            if processed == 0:
+                QMessageBox.information(self, "工程完了", "数量実績が未登録です。続けて登録してください。キャンセルすると完了しません。")
+                if not self._register_quantity_for_operation(step_id):
+                    return
+            elif available_input_quantity(self.db.conn, step_id) > 0:
+                if QMessageBox.question(self, "工程完了", "追加の数量実績を登録しますか？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                    if not self._register_quantity_for_operation(step_id):
+                        return
+            processed, good, defective = quantity_totals(self.db.conn, step_id)
+            if QMessageBox.question(self, "工程完了確認", f"累計処理：{processed}個／良品：{good}個／不良：{defective}個\nこの実績で工程を完了しますか？（登録済み実績はキャンセルしても保持されます）", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         try:
-            update_order_operation_state(self.db.conn, step_id, state, completed_on)
+            update_order_operation_state(self.db.conn, step_id, state, completed_on, mode=getattr(self.db,"admin_mode",None), sync_procurement=True, require_quantity=True)
         except WorkOrderOperationError as exc:
             QMessageBox.warning(self, "工程状態", str(exc)); return
         self.on_change()
+        if state == "着手中" and current == "完了":
+            # Reopen the existing editor, not a second quantity-entry workflow.
+            # The state change has committed; closing the editor retains actuals.
+            for i in range(self.operation_table.rowCount()):
+                item = self.operation_table.item(i, 0)
+                if item is not None and item.data(Qt.UserRole) == step_id:
+                    self.operation_table.selectRow(i)
+                    self.open_operation_details()
+                    break
+            else:
+                QMessageBox.information(self, "工程実績管理", "完了解除しました。対象工程を再選択して実績を確認してください。")
+        if state == "着手中" and current == "未着手" and available_input_quantity(self.db.conn, step_id) > 0:
+            if QMessageBox.question(self, "数量実績", "続けて数量実績を登録しますか？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                self._register_quantity_for_operation(step_id)
 
 
 class ManufacturingWidget(QWidget):
@@ -6520,7 +6897,7 @@ class ManufacturingWidget(QWidget):
             completed_on, ok = QInputDialog.getText(self, "工程完了日", "実績日（YYYY-MM-DD）", text=date.today().isoformat())
             if not ok: return
         try:
-            set_step_state(self.db.conn, step_id, state, completed_on)
+            set_step_state(self.db.conn, step_id, state, completed_on, mode=getattr(self.db,"admin_mode",None))
         except FlowError as exc:
             self._error(exc); return
         self.on_change()
@@ -6542,23 +6919,364 @@ class ManufacturingWidget(QWidget):
         self.on_change()
 
 
+class AssemblyActualsWidget(QWidget):
+    """製番内の組立工程・着手遅れ・部品集結状況を確認し、状態を報告する。"""
+    part_requested = Signal(int)
+    work_order_requested = Signal(int)
+
+    def __init__(self, db, on_change):
+        super().__init__()
+        self.db = db
+        self.on_change = on_change
+        self._pending = {}
+        self._pending_sub = {}
+        root = QVBoxLayout(self)
+        root.addWidget(_mes_action_heading("組立実績の報告・編集"))
+        controls = QHBoxLayout()
+        self.production_filter = QComboBox()
+        self.production_filter.addItem("全製番", None)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("製番・機種・組立工程名で検索")
+        self.search.setClearButtonEnabled(True)
+        self.state_filter = QComboBox()
+        self.state_filter.addItems(["すべて", *ORDER_STATES])
+        reload_btn = _mes_action_button(QPushButton("一覧を更新"))
+        controls.addWidget(QLabel("製番")); controls.addWidget(self.production_filter)
+        controls.addWidget(self.search, 1)
+        controls.addWidget(self.state_filter)
+        controls.addWidget(reload_btn)
+        root.addLayout(controls)
+        self.table = QTableWidget(0, 14)
+        self.table.setHorizontalHeaderLabels(["製番", "工程順", "機種", "組立工程ID", "組立工程名", "組立区分（マスタ）", "供給先Assy（マスタ）", "部品集結予定", "組立開始予定", "組立完了予定", "状態", "判定", "確定供給先", "Sub Assy物流状態"])
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        root.addWidget(self.table, 3)
+        action = _mes_action_button(QPushButton("選択した組立工程の実績状態を変更…"), "primary")
+        actions = QHBoxLayout()
+        actions.addWidget(action)
+        logistics_action = _mes_action_button(QPushButton("Sub Assyの物流状態を変更…"), "primary")
+        logistics_action.clicked.connect(self.edit_supply)
+        actions.addWidget(logistics_action)
+        actions.addStretch()
+        root.addLayout(actions)
+        root.addWidget(_mes_action_heading("選択工程の未納・納品未確認の供給品"))
+        self.pending_label = QLabel("組立工程を選択してください。")
+        root.addWidget(self.pending_label)
+        self.pending_table = QTableWidget(0, 5)
+        self.pending_table.setHorizontalHeaderLabels(["品番／組立工程ID", "品名／工程名", "要求数量", "未納・要確認経路", "進捗と状態"])
+        self.pending_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.pending_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.pending_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.pending_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.pending_table.horizontalHeader().setStretchLastSection(True)
+        root.addWidget(self.pending_table, 2)
+        jump_btn = _mes_action_button(QPushButton("選択した供給品を確認…"), "primary")
+        jump_actions=QHBoxLayout()
+        jump_actions.addWidget(jump_btn)
+        bulk_btn=_mes_action_button(QPushButton("選択部品のまとめ手配を確認…"))
+        bulk_btn.clicked.connect(self.open_bulk_supply)
+        jump_actions.addWidget(bulk_btn)
+        work_btn=_mes_action_button(QPushButton("まとめ手配の製作指示を確認…"))
+        work_btn.clicked.connect(self.open_bulk_work_order)
+        jump_actions.addWidget(work_btn)
+        allocation_btn=_mes_action_button(QPushButton("まとめ手配の引当・出庫管理…"),"primary")
+        allocation_btn.clicked.connect(self.manage_bulk_allocation)
+        jump_actions.addWidget(allocation_btn)
+        jump_actions.addStretch()
+        root.addLayout(jump_actions)
+        self.production_filter.currentIndexChanged.connect(self.apply_filters)
+        self.search.textChanged.connect(self.apply_filters)
+        self.state_filter.currentTextChanged.connect(self.apply_filters)
+        reload_btn.clicked.connect(self.refresh)
+        action.clicked.connect(self.edit_state)
+        self.table.doubleClicked.connect(self.edit_state)
+        self.table.itemSelectionChanged.connect(self.refresh_pending)
+        jump_btn.clicked.connect(self.open_part)
+        self.pending_table.doubleClicked.connect(self.open_part)
+        self.refresh()
+
+    def selected_id(self):
+        row = self.table.currentRow()
+        if row < 0 or self.table.isRowHidden(row):
+            return None
+        item = self.table.item(row, 0)
+        return item.data(Qt.UserRole) if item is not None else None
+
+    def refresh(self):
+        old_id = self.selected_id()
+        old_production = self.production_filter.currentData()
+        rows = self.db.list_orders()
+        names = assembly_process_names(self.db.conn, rows)
+        supplies = supply_records(self.db.conn)
+        deemed=defaultdict(list)
+        for h in self.db.conn.execute("SELECT assembly_order_id,kind,supply_id,old_state,new_state,reported_at FROM assembly_deemed_issue_history ORDER BY id"):
+            deemed[h[0]].append(f"{h[5]}：{'部品手配' if h[1]=='proc' else 'Sub Assy'} ID:{h[2]} {h[3]} → {h[4]}")
+            if h[1]=="sub": deemed[h[2]].append(f"{h[5]}：供給先組立ID {h[0]} の完了報告による見なし：{h[3]} → {h[4]}")
+        order_lookup = {r["id"]:r for r in rows}
+        linked = {r[0]: r[1] for r in self.db.conn.execute("""SELECT l.production_order_id,m.id
+            FROM assembly_plan_master_links l JOIN assembly_process_masters m ON m.id=l.master_id""")}
+        masters = {r['id']: r for r in self.db.conn.execute('SELECT id,series,process_order,process_name,assembly_kind,supply_to_master_id FROM assembly_process_masters')}
+        master_ids = {(r['series'],format_assembly_master_id(r['id'])): r['id'] for r in masters.values()}
+        def master(r):
+            return masters.get(linked.get(r['id'], master_ids.get((r['series'],r['assembly_process']))))
+        def seq(r):
+            m = master(r)
+            return m['process_order'] if m is not None else None
+        rows = sorted(rows, key=lambda r: (r['production_no'], seq(r) is None, seq(r) or 0, r['id']))
+        _, covered = bulk_progress_view(self.db.conn)
+        from bulk_issue import issue_index
+        self._issue_counts = issue_index(self.db.conn)
+        self._pending = pending_parts(self.db.progress_tree_rows(), covered, self._issue_counts)
+        self._visible_supply = pending_parts(self.db.progress_tree_rows(), covered, self._issue_counts, include_issued=True)
+        self._pending_sub = pending_sub_assys(self.db.conn, rows)
+        self._route_rows = defaultdict(list)
+        for r in self.db.list_procurements():
+            self._route_rows[r['part_id']].append(r)
+        self._covered = covered
+        self._bulk_execution = bulk_execution_index(self.db.conn)
+        from bulk_allocation import allocation_index
+        self._allocation_counts=allocation_index(self.db.conn)
+        self._completed_ids = completed_procurement_ids(self.db.conn)
+        self._started_ids = started_procurement_ids(self.db.conn)
+        self._status_progress = _progress_master(self.db.conn)
+        self.production_filter.blockSignals(True)
+        self.production_filter.clear(); self.production_filter.addItem("全製番", None)
+        for number in sorted({r['production_no'] for r in rows}):
+            self.production_filter.addItem(number, number)
+        idx = self.production_filter.findData(old_production)
+        self.production_filter.setCurrentIndex(max(0,idx))
+        self.production_filter.blockSignals(False)
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(rows))
+        self.table.clearSelection(); self.table.setCurrentCell(-1,-1)
+        for i,r in enumerate(rows):
+            warn=assembly_warning(r,len(self._pending.get(r['id'],())),date.today(),len(self._pending_sub.get(r['id'],())))
+            m = master(r)
+            kind = m['assembly_kind'] if m is not None else None
+            destination = masters.get(m['supply_to_master_id']) if m is not None else None
+            target_label = (f"{format_assembly_master_id(destination['id'])} / {destination['process_name']}"
+                            if destination is not None else ('未設定' if kind == 'Sub Assy' else '—'))
+            vals=[r['production_no'],seq(r),r['series'],r['assembly_process'],names[r['id']],kind or '未設定',target_label,
+                  r['parts_completion_date'],r['assembly_start_date'],r['assembly_finish_date'],r['state'],warn+('／' if warn else '')+'見なし履歴あり' if deemed.get(r['id']) else warn]
+            saved = supplies.get(r['id'])
+            confirmed = order_lookup.get(saved[0]) if saved else None
+            vals.extend([f"{confirmed['production_no']} / {confirmed['assembly_process']} / {names[confirmed['id']]}" if confirmed is not None else '—',
+                         f"{saved[1]} ({LOGISTICS_PERCENT.get(saved[1],0)}%)" if saved else ('納入前' if kind=='Sub Assy' else '—')])
+            for j,value in enumerate(vals):
+                item=QTableWidgetItem(str(value if value is not None else ''))
+                item.setData(Qt.UserRole,int(r['id']))
+                if j==10:
+                    item.setForeground(_mes_status_qcolor({'計画':'black','進行中':'darkorange','完了':'green','保留':'purple'}.get(value,'black')))
+                if j==11 and warn: item.setForeground(_mes_status_qcolor('red'))
+                if j in (10,11,13) and deemed.get(r['id']):
+                    item.setToolTip("見なし出庫・完了の報告履歴（実際の日付は未確認）\n"+"\n".join(deemed[r['id']]))
+                self.table.setItem(i,j,item)
+        self.table.blockSignals(False)
+        self.apply_filters()
+        if old_id is not None:
+            for i in range(self.table.rowCount()):
+                if self.table.item(i,0).data(Qt.UserRole)==old_id and not self.table.isRowHidden(i):
+                    self.table.selectRow(i); break
+        self.refresh_pending()
+
+    def apply_filters(self,*_):
+        words=[unicodedata.normalize('NFKC',w).casefold() for w in self.search.text().split()]
+        state=self.state_filter.currentText(); production=self.production_filter.currentData()
+        for i in range(self.table.rowCount()):
+            content=unicodedata.normalize('NFKC',' '.join(self.table.item(i,j).text() for j in range(7))).casefold()
+            self.table.setRowHidden(i,not (all(w in content for w in words) and
+                (state=='すべて' or self.table.item(i,10).text()==state) and
+                (production is None or self.table.item(i,0).text()==production)))
+        self.refresh_pending()
+
+    def refresh_pending(self):
+        self.pending_table.setRowCount(0)
+        oid=self.selected_id()
+        if oid is None:
+            self.pending_label.setText('組立工程を選択してください。'); return
+        items=self._visible_supply.get(oid,[])
+        subs=self._pending_sub.get(oid,[])
+        self.pending_label.setText(f"要確認：部品 {len(self._pending.get(oid,[]))}件／Sub Assy {len(subs)}件（まとめ手配は出庫済も表示）")
+        for part in items:
+            pid=part['part_id']
+            route_text=route_progress_text(self._route_rows.get(pid,[]),self._completed_ids,
+                self._status_progress,self._started_ids,covered=pid in self._covered)
+            if pid in self._covered:
+                supply=self._covered[pid]
+                route_text=bulk_execution_text(supply['number'],supply['quantity'],self._bulk_execution.get(supply['id'],[]))
+                route_text += f"／この製番の引当 {self._allocation_counts.get(pid,0)}/{part['quantity']}個／出庫 {self._issue_counts.get(pid,0)}/{part['quantity']}個"
+            vals=[part['part_no'],part['part_name'],part['quantity'], '／'.join(f'{label}：{status}' for label,status in part['checks']),route_text]
+            self._append_pending(vals,'part',pid)
+        for sub in subs:
+            vals=[sub['code'],'Sub Assy：'+sub['name'],'—',sub['reason'],f"{sub['state']} ／ {sub['stage']}"]
+            self._append_pending(vals,'sub',sub['order_id'])
+
+    def _append_pending(self, vals, kind, key):
+        i=self.pending_table.rowCount()
+        self.pending_table.insertRow(i)
+        for j,value in enumerate(vals):
+            cell=QTableWidgetItem(str(value if value is not None else ''))
+            cell.setData(Qt.UserRole,key)
+            cell.setData(Qt.UserRole+1,kind)
+            self.pending_table.setItem(i,j,cell)
+
+    def focus_order(self, oid):
+        for i in range(self.table.rowCount()):
+            if self.table.item(i,0).data(Qt.UserRole)==oid:
+                self.search.clear()
+                self.state_filter.setCurrentText('すべて')
+                production=self.table.item(i,0).text()
+                idx=self.production_filter.findData(production)
+                self.production_filter.setCurrentIndex(max(0,idx))
+                self.apply_filters()
+                self.table.selectRow(i)
+                self.table.scrollToItem(self.table.item(i,0))
+                self.refresh_pending()
+                return True
+        return False
+
+    def open_part(self,*_):
+        items=self.pending_table.selectedItems()
+        if not items:
+            QMessageBox.information(self,'組立実績','確認する供給品を選択してください。'); return
+        key=items[0].data(Qt.UserRole)
+        if items[0].data(Qt.UserRole+1)=='sub':
+            if key is None or not self.focus_order(int(key)):
+                QMessageBox.information(self,'組立実績','供給工程を一意に特定できません。組立工程マスタと展開を確認してください。')
+            return
+        self.part_requested.emit(int(key))
+
+    def selected_bulk(self):
+        selected=self.pending_table.selectedItems()
+        if not selected or selected[0].data(Qt.UserRole+1)!='part':
+            QMessageBox.information(self,'組立実績','まとめ手配の対象部品を選択してください。')
+            return None
+        supply=self._covered.get(selected[0].data(Qt.UserRole))
+        if not supply:
+            QMessageBox.information(self,'組立実績','この部品は有効なまとめ手配の対象ではありません。')
+        return supply
+
+    def open_bulk_supply(self):
+        supply=self.selected_bulk()
+        if supply:
+            self.part_requested.emit(-int(supply['id']))
+
+    def open_bulk_work_order(self):
+        supply=self.selected_bulk()
+        if not supply: return
+        rows=self._bulk_execution.get(supply['id'],[])
+        if not rows:
+            QMessageBox.information(self,'組立実績','まとめ手配の製作指示はありません。')
+            return
+        if len(rows)>1:
+            options=[f"{r.number}（指示 {r.planned}個）" for r in rows]
+            value,ok=QInputDialog.getItem(self,'製作指示の選択','確認する製作指示',options,0,False)
+            if not ok: return
+            selected=rows[options.index(value)]
+        else: selected=rows[0]
+        self.work_order_requested.emit(selected.work_order_id)
+
+    def manage_bulk_allocation(self):
+        supply=self.selected_bulk()
+        if not supply: return
+        from bulk_allocation_ui import show_bulk_allocation_dialog
+        if show_bulk_allocation_dialog(self,self.db.conn,supply['id'],getattr(self.db,'admin_mode',None),self.pending_table.selectedItems()[0].data(Qt.UserRole)):
+            self.on_change()
+
+    def edit_supply(self, *_):
+        oid = self.selected_id()
+        if oid is None:
+            QMessageBox.information(self,"組立実績","対象のSub Assyを選択してください。"); return
+        try:
+            saved = supply_records(self.db.conn).get(oid)
+            target, old = saved if saved else (resolve_supply_target(self.db.conn,oid),'納入前')
+            if self.db.get_order(oid)['state'] != '完了':
+                raise ValueError("Sub Assyの組立工程を完了してから物流状態を変更してください。")
+            destination = self.db.get_order(target)
+            if destination is None:
+                raise ValueError("供給先が見つかりません。")
+            stage, ok = QInputDialog.getItem(self,"Sub Assy物流状態",
+                f"供給先：{destination['production_no']} / {destination['assembly_process']}\n物流状態（数量実績は変更しません）",
+                list(ASSEMBLY_LOGISTICS_STATES),ASSEMBLY_LOGISTICS_STATES.index(old),False)
+            if not ok or stage == old: return
+            if ASSEMBLY_LOGISTICS_STATES.index(stage) < ASSEMBLY_LOGISTICS_STATES.index(old):
+                if not getattr(getattr(self.db,'admin_mode',None),'enabled',False):
+                    raise ValueError("物流状態の巻き戻しには管理者モードが必要です。")
+                if QMessageBox.question(self,"管理者：物流状態の巻き戻し",f"{old} → {stage} に変更します。供給先は維持します。",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                    return
+            update_supply_stage(self.db.conn,oid,old,stage,mode=getattr(self.db,'admin_mode',None),expected_target=target)
+        except (ValueError,sqlite3.Error) as exc:
+            QMessageBox.warning(self,"Sub Assy物流状態",str(exc)); return
+        self.on_change()
+
+    def edit_state(self, *_):
+        order_id = self.selected_id()
+        if order_id is None:
+            QMessageBox.information(self, "組立実績", "対象の組立工程を選択してください。")
+            return
+        row = self.db.get_order(order_id)
+        if row is None or not str(row["assembly_process"] or "").strip():
+            QMessageBox.warning(self, "組立実績", "組立工程を展開してから実績を登録してください。")
+            return
+        old = row["state"]
+        state, ok = QInputDialog.getItem(self, "組立実績", f'{row["production_no"]} / {row["assembly_process"]} の状態',
+            ORDER_STATES, ORDER_STATES.index(old) if old in ORDER_STATES else 0, False)
+        if not ok or old == state:
+            return
+        try:
+            from assembly_completion import preview_completion
+            mode=getattr(self.db,'admin_mode',None)
+            approved=None
+            if old=='完了':
+                if not getattr(mode,'enabled',False):
+                    raise ValueError("組立完了の巻き戻しには管理者モードが必要です。")
+                if QMessageBox.question(self,"管理者：組立完了の巻き戻し",
+                    "組立状態を巻き戻します。供給品の出庫状態・実績は自動で戻しません。実行しますか？",
+                    QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes: return
+            if state=='完了':
+                items=preview_completion(self.db.conn,order_id)
+                if items:
+                    details="\n".join(f"{i.label}：{i.status}"+(f"（{i.error}）" if i.error else "") for i in items)
+                    if any(i.error for i in items):
+                        QMessageBox.warning(self,"組立完了：供給確認が必要",details); return
+                    dlg=QMessageBox(QMessageBox.Question,"組立完了：見なし出庫の確認",
+                        "未出庫の供給品があります。以下を見なし出庫済にして組立を完了しますか？\n"
+                        "未完了のSub Assyは組立完了も見なします。数量・納品日は変更しません。",
+                        QMessageBox.Yes|QMessageBox.No,self)
+                    dlg.setDetailedText(details)
+                    dlg.setInformativeText(details if len(details)<800 else details[:800]+"…（詳細を表示して全件確認してください）")
+                    dlg.setDefaultButton(QMessageBox.No)
+                    if dlg.exec()!=QMessageBox.Yes: return
+                    approved=items
+            update_assembly_state(self.db.conn, order_id, old, state, mode=mode, approved=approved)
+        except (ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "組立実績", str(exc))
+            return
+        self.on_change()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__(); self.db=Database(DB_PATH)
         self.admin_mode = AdminMode()
         self.db.admin_mode = self.admin_mode
         self.setWindowTitle(f"生産管理アプリ | {APP_NAME} v{APP_VERSION}"); self.resize(1480,900)
-        self.tabs=QTabWidget(); self.dashboard=DashboardWidget(self.db); self.progress_tree=ProgressTreeWidget(self.db,self.refresh_all); self.orders=OrdersWidget(self.db,self.refresh_all); self.bom=BomWidget(self.db,self.refresh_all); self.procurements=ProcurementsWidget(self.db,self.refresh_all); self.masters=MastersWidget(self.db,self.refresh_all); self.manufacturing=ManufacturingWidget(self.db,self.refresh_all); self.work_orders=WorkOrdersWidget(self.db,self.refresh_all)
+        self.tabs=QTabWidget(); self.dashboard=DashboardWidget(self.db); self.progress_tree=ProgressTreeWidget(self.db,self.refresh_all); self.orders=OrdersWidget(self.db,self.refresh_all); self.bom=BomWidget(self.db,self.refresh_all); self.procurements=ProcurementsWidget(self.db,self.refresh_all); self.masters=MastersWidget(self.db,self.refresh_all); self.assembly_actuals=AssemblyActualsWidget(self.db,self.refresh_all); self.work_orders=WorkOrdersWidget(self.db,self.refresh_all)
         self.tabs.addTab(self.dashboard, "ダッシュボード")
         self.tabs.addTab(self.orders, "① 生産計画")
         self.tabs.addTab(self.procurements, "② 手配")
         self.tabs.addTab(self.progress_tree, "③ 進捗ツリー")
         self.tabs.addTab(self.work_orders, "製作指示")
-        self.tabs.addTab(self.manufacturing, "加工実績")
+        self.tabs.addTab(self.assembly_actuals, "組立実績")
         self.tabs.addTab(self.bom, "部品表")
         self.tabs.addTab(self.masters, "マスタ")
         self.setCentralWidget(self.tabs)
         self.procurements.supply_requested.connect(self.open_supply_in_tree)
+        self.assembly_actuals.part_requested.connect(self.open_supply_in_tree)
+        self.assembly_actuals.work_order_requested.connect(self.open_issued_work_order)
         self.procurements.work_order_issued.connect(self.open_issued_work_order)
         self.dashboard.procurement_requested.connect(self.open_procurement_in_tree)
         self.dashboard.bottleneck_requested.connect(self.open_bottleneck_details)
@@ -6616,6 +7334,8 @@ class MainWindow(QMainWindow):
         QSettings(THEME_ORGANIZATION, THEME_APPLICATION).setValue("ui/dark_mode", enabled)
         self.statusBar().showMessage("表示テーマ：" + ("ダーク" if enabled else "ライト"), 4000)
     def open_issued_work_order(self, oid):
+        # Navigation from procurement must not be blocked by an earlier filter.
+        self.work_orders.clear_order_search()
         table = self.work_orders.table
         for i in range(table.rowCount()):
             if table.item(i, 0).data(Qt.UserRole) == oid:
@@ -6647,7 +7367,7 @@ class MainWindow(QMainWindow):
             self.open_procurement_in_tree(dialog.selected_procurement_id)
 
     def refresh_all(self):
-        self.orders.refresh(); self.bom.refresh(); self.procurements.refresh(); self.work_orders.refresh(); self.manufacturing.refresh(); self.masters.refresh(); self.dashboard.refresh(); self.progress_tree.refresh()
+        self.orders.refresh(); self.bom.refresh(); self.procurements.refresh(); self.work_orders.refresh(); self.assembly_actuals.refresh(); self.masters.refresh(); self.dashboard.refresh(); self.progress_tree.refresh()
         self.statusBar().showMessage(f"更新: {datetime.now().strftime('%Y/%m/%d %H:%M:%S')}  DB: {DB_PATH}",5000)
 
 

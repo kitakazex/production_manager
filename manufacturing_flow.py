@@ -109,7 +109,7 @@ def can_start(conn, step_id):
             and (idx == 0 or steps[idx-1][3] == '完了'))
 
 
-def set_step_state(conn, step_id, state, completed_on=None):
+def set_step_state(conn, step_id, state, completed_on=None, *, mode=None):
     if state not in STATES:
         raise FlowError('工程状態が不正です')
     if (state == '完了') != (completed_on is not None):
@@ -118,6 +118,9 @@ def set_step_state(conn, step_id, state, completed_on=None):
         _day(completed_on)
     part_id, steps, idx = _located(conn, step_id)
     current = steps[idx]
+    from progress_rollback_guard import is_rollback
+    if is_rollback(current[3], state) and not getattr(mode, 'enabled', False):
+        raise FlowError('ステータスの巻き戻しには管理者モードが必要です。')
     if current[4] not in OWNERS or not current[5].strip():
         raise FlowError('担当区分・担当部署／発注先を先に登録してください')
     if state != '未着手' and not can_start(conn, step_id):

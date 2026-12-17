@@ -19,19 +19,28 @@ class IssueTests(unittest.TestCase):
             for step in raw[2]:
                 step[1]='社内製作'; step[3]='作業区A'
             self.c.execute('UPDATE bulk_procurement_orders SET route_json=? WHERE id=1',(json.dumps(raw,ensure_ascii=False),))
-    def issue(self,key,no='WO-1',qty=1):
-        return issue_from_supply(self.c,key,read_source(self.c,key),no,qty)
+    def issue(self,key,no='WO-1',qty=None):
+        source=read_source(self.c,key)
+        return issue_from_supply(self.c,key,source,no,source['quantity'] if qty is None else qty)
+    def legacy_issue(self,key,no='WO-1',qty=1):
+        # Reproduce pre-C2 records using the original issuance validations.
+        from unittest.mock import patch
+        with patch('work_order_issue.validate_single_issue'):
+            return self.issue(key,no,qty)
     def test_four_types(self):
         keys=[SourceKey('individual',2),SourceKey('individual_additional',1,self.f.add_ind()),SourceKey('bulk',1),SourceKey('bulk_additional',self.f.add_bulk())]
         for i,k in enumerate(keys):
             oid=self.issue(k,str(i)); self.assertEqual(get_work_order_source(self.c,oid),read_source(self.c,k))
-            self.assertEqual(issued_quantity(self.c,k),1)
+            self.assertEqual(issued_quantity(self.c,k),read_source(self.c,k)['quantity'])
             row=self.c.execute('SELECT work_state,completed_on,planned_start_date,planned_finish_date FROM mes_work_order_operations WHERE work_order_id=?',(oid,)).fetchone()
             self.assertEqual(tuple(row[:2]),('未着手',None))
             self.assertEqual(tuple(row[2:]),('2026-12-10','2026-12-12') if i==0 else (None,None))
         self.assertEqual(self.c.execute('PRAGMA foreign_key_check').fetchall(),[])
     def test_split_and_limit(self):
-        k=SourceKey('bulk',1); self.issue(k,'a',2); self.issue(k,'b',4)
+        k=SourceKey('bulk',1)
+        with self.assertRaisesRegex(SourceError,'分割発行'): self.issue(k,'a',2)
+        self.assertEqual(issued_quantity(self.c,k),0)
+        self.issue(k,'b',6)
         self.assertEqual(issued_quantity(self.c,k),6)
         with self.assertRaises(SourceError): self.issue(k,'c')
     def test_ambiguous(self):
@@ -137,11 +146,12 @@ class IssueTests(unittest.TestCase):
     def test_full_issue_status_and_reissue_guard(self):
         from work_order_issue import supply_choices, FULLY_ISSUED, issue_status
         k=SourceKey('bulk',1)
-        self.issue(k,'a',2)
+        self.legacy_issue(k,'a',2)
         _,source,remaining,_,error=supply_choices(self.c,-1)[0]
-        self.assertFalse(error)
-        self.assertEqual(issue_status(source,remaining,error),'一部発行済み（残り4個発行可能）')
-        self.issue(k,'b',4)
+        self.assertIn('追加発行不可',error)
+        self.assertEqual(issue_status(source,remaining,error),error)
+        with self.assertRaises(SourceError): self.issue(k,'b',4)
+        self.legacy_issue(k,'b',4)
         _,source,remaining,_,error=supply_choices(self.c,-1)[0]
         self.assertEqual(remaining,0)
         self.assertEqual(error,FULLY_ISSUED)

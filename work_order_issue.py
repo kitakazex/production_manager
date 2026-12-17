@@ -6,6 +6,17 @@ from issue_recovery import step_issues
 from vendor_classification import resolve_vendor_name
 
 
+
+def suggest_work_order_number(conn):
+    """Same format as batch issue; availability is checked but not reserved."""
+    from uuid import uuid4
+    for _ in range(32):
+        candidate='WO-'+uuid4().hex[:12].upper()
+        if not conn.execute('SELECT 1 FROM mes_work_orders WHERE work_order_no=?',(candidate,)).fetchone():
+            return candidate
+    raise SourceError('製作指示番号の候補を作成できません。もう一度お試しください。')
+
+
 def ensure_issue_schema(conn):
     with conn:
         conn.execute('''CREATE TABLE IF NOT EXISTS mes_work_order_operation_sources (
@@ -61,6 +72,15 @@ def issued_quantity(conn, key):
     return conn.execute('SELECT COALESCE(SUM(w.planned_quantity),0) FROM mes_work_orders w JOIN mes_work_order_sources s ON s.work_order_id=w.id WHERE s.kind=? AND '+predicate,(key.kind,*args)).fetchone()[0]
 
 
+PARTIALLY_ISSUED = '一部発行済み（追加発行不可。既存指示を確認してください）'
+
+def validate_single_issue(total, issued, quantity):
+    if issued > 0:
+        raise SourceError(PARTIALLY_ISSUED)
+    if quantity != total:
+        raise SourceError('分割発行はできません。手配数量の全数を指示してください。')
+
+
 FULLY_ISSUED = '全数発行済み（再発行不要）'
 
 
@@ -68,7 +88,7 @@ def issue_status(source, remaining, error):
     if error:
         return error
     if source and 0 < remaining < source['quantity']:
-        return f'一部発行済み（残り{remaining}個発行可能）'
+        return PARTIALLY_ISSUED
     return '発行可能'
 
 
@@ -85,6 +105,7 @@ def _issue_in_transaction(conn, key, expected, order_no, quantity, notes):
         raise SourceError(FULLY_ISSUED)
     if quantity > remaining:
         raise SourceError('未指示数量を超えています。')
+    validate_single_issue(source['quantity'], source['quantity'] - remaining, quantity)
     ops = _operations(conn, source)
     required = _day(source.get('parts_completion_date') if key.kind.startswith('individual') else source.get('planned_due') if key.kind == 'bulk' else None)
     oid = conn.execute('''INSERT INTO mes_work_orders(work_order_no,part_no,planned_quantity,required_date,route_code,notes,created_at)
@@ -151,10 +172,17 @@ def supply_choices(conn, selection):
             error = FULLY_ISSUED
         elif remaining < 0:
             error = '指示済数量が手配数量を超過しています。'
+        elif remaining < source['quantity']:
+            error = PARTIALLY_ISSUED
         result.append((key,source,remaining,ops,error))
     return result
 
 
 def guard_archive_scope(conn, scope):
+    if scope in ('orders','parts','procurements') and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='assembly_deemed_issue_history'").fetchone():
+        query="SELECT 1 FROM assembly_deemed_issue_history"+("" if scope=='orders' else " WHERE kind='proc'")+" LIMIT 1"
+        if conn.execute(query).fetchone():
+            raise SourceError('組立の見なし出庫履歴があります。関連範囲の一括置換・クリアは未対応です。')
     if scope in ('orders','parts','procurements') and conn.execute('SELECT 1 FROM mes_work_order_sources LIMIT 1').fetchone():
         raise SourceError('手配連携済みの製作指示があります。完全復元対応まで、この範囲のアーカイブ・クリア・復帰はできません。')

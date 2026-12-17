@@ -8,7 +8,7 @@ from work_order_management import delete_order, order_snapshot
 class AdminDeletionTests(unittest.TestCase):
     def setUp(self):
         f=fixture.ManagementTests('test_edit_delete'); f.setUp(); self.addCleanup(f.doCleanups)
-        self.c=f.c; self.k=f.k; self.oid=f.f.issue(self.k,'target',2); self.other=f.f.issue(self.k,'other',1)
+        self.c=f.c; self.k=f.k; self.oid=f.f.legacy_issue(self.k,'target',2); self.other=f.f.legacy_issue(self.k,'other',1)
         self.mode=AdminMode(); self.mode.set_enabled(True,confirmed=True)
         self.op=self.c.execute('SELECT id FROM mes_work_order_operations WHERE work_order_id=? ORDER BY process_order',(self.oid,)).fetchone()[0]
         with self.c:

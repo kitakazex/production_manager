@@ -68,17 +68,18 @@ def order_operation_can_start(conn, step_id):
     steps, idx = _get_step_context(conn, step_id)
     if idx == 0:
         return True
-    previous = steps[idx-1]
-    if previous[6] == '完了':
-        return True  # 既存の工程完了フローも維持
-    from work_order_handoffs import received_total
-    from work_order_quantities import quantity_totals
-    # 部分着手は「工程間引渡実績」があり、投入可能な良品が残っている場合だけ許す。
-    handed = received_total(conn, step_id)
-    return handed > quantity_totals(conn, step_id)[0]
+    from work_order_quantities import available_input_quantity
+    return available_input_quantity(conn, step_id) > 0
 
 
-def update_order_operation_state(conn, step_id, state, completed_on=None):
+def update_order_operation_state(conn, step_id, state, completed_on=None, *, caller_transaction=False, mode=None, sync_procurement=False, require_quantity=False):
+    if sync_procurement and not caller_transaction:
+        if conn.in_transaction:
+            raise WorkOrderOperationError('別の更新処理が進行中です。')
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            return update_order_operation_state(conn, step_id, state, completed_on,
+                caller_transaction=True, mode=mode, sync_procurement=True, require_quantity=require_quantity)
     if state not in STATES:
         raise WorkOrderOperationError('工程状態が不正です')
     if (state == '完了') != (completed_on is not None):
@@ -91,17 +92,37 @@ def update_order_operation_state(conn, step_id, state, completed_on=None):
             raise WorkOrderOperationError('実績日はYYYY-MM-DD形式で指定してください') from None
     steps, idx = _get_step_context(conn, step_id)
     current = steps[idx]
+    if state != current[6] or completed_on != current[7]:
+        from progress_logistics import require_open_operation
+        require_open_operation(conn,step_id,WorkOrderOperationError)
+    from progress_rollback_guard import is_rollback
+    if is_rollback(current[6], state) and not getattr(mode, 'enabled', False):
+        raise WorkOrderOperationError('ステータスの巻き戻しには管理者モードが必要です。')
+    linked_rollback_pid = None
+    if is_rollback(current[6], state) and state == '未着手':
+        # Linked rollback must use the explicit synchronization path.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mes_work_order_operation_sources'").fetchone():
+            link = conn.execute("SELECT procurement_id FROM mes_work_order_operation_sources WHERE operation_id=?", (step_id,)).fetchone()
+            if link and link[0] is not None:
+                source = conn.execute("SELECT status FROM procurements WHERE id=?", (link[0],)).fetchone()
+                if sync_procurement:
+                    linked_rollback_pid = link[0]
+                elif not source or source[0] != '未手配':
+                    raise WorkOrderOperationError('手配連携済み工程は連携訂正が必要です。')
+            elif sync_procurement and link:
+                raise WorkOrderOperationError('まとめ手配の連携訂正は未対応です。')
     from work_order_quantities import quantity_totals
     from work_order_handoffs import handoff_total
     processed, good, _ = quantity_totals(conn, step_id)
+    if require_quantity and state == '完了' and processed <= 0:
+        raise WorkOrderOperationError('工程完了には数量実績の登録が必要です。')
     if state == '未着手' and (processed or handoff_total(conn, step_id)):
         raise WorkOrderOperationError('数量実績・引渡実績がある工程は未着手に戻せません')
     if state != '未着手' and current[6] == '未着手' and not order_operation_can_start(conn, step_id):
-        raise WorkOrderOperationError('前工程の完了または工程間引渡が必要です')
+        raise WorkOrderOperationError('前工程からの引渡実績と処理可能数量が必要です')
     if state != '未着手' and idx > 0:
         from work_order_handoffs import received_total
-        prev = steps[idx-1]
-        if prev[6] != '完了' and received_total(conn, step_id) <= 0:
+        if steps[idx-1][6] != '完了' and received_total(conn, step_id) <= 0:
             raise WorkOrderOperationError('先行工程からの引渡実績がありません')
     if state == '未着手' and any(s[6] != '未着手' for s in steps[idx+1:]):
         raise WorkOrderOperationError('後続工程が着手済みのため未着手へ戻せません')
@@ -111,6 +132,15 @@ def update_order_operation_state(conn, step_id, state, completed_on=None):
         raise WorkOrderOperationError('先行工程より早い完了日は登録できません')
     if completed_on and any(s[7] and completed_on > s[7] for s in steps[idx+1:]):
         raise WorkOrderOperationError('後続工程より遅い完了日は登録できません')
-    with conn:
+    from contextlib import nullcontext
+    if caller_transaction and not conn.in_transaction:
+        raise WorkOrderOperationError("更新トランザクションが必要です")
+    with (nullcontext() if caller_transaction else conn):
+        if linked_rollback_pid is not None:
+            from progress_linked_rollback import rollback_linked_start
+            rollback_linked_start(conn, linked_rollback_pid, step_id, mode=mode)
         conn.execute('UPDATE mes_work_order_operations SET work_state=?,completed_on=? WHERE id=?',
                      (state,completed_on,step_id))
+        if sync_procurement and state in ('着手中', '完了'):
+            from progress_reverse_start import sync_execution_start
+            sync_execution_start(conn, step_id)

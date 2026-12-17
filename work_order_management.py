@@ -53,8 +53,8 @@ def update_order(conn, oid, expected, number, quantity, required, notes):
             if has_execution(conn, oid):
                 raise WorkOrderError('進行・実績があるため指示数量の変更は未対応です。備考・必要日等は変更できます。')
             limit = quantity_limit(conn, oid)
-            if limit is not None and quantity > limit:
-                raise WorkOrderError(f'手配数量の上限（この指示に対して {limit} 個）を超えています。')
+            if limit is not None:
+                raise WorkOrderError('手配連携済みの指示数量は変更できません。手配元を確認し、必要に応じて取消・再発行してください。')
         conn.execute('UPDATE mes_work_orders SET work_order_no=?,planned_quantity=?,required_date=?,notes=? WHERE id=?', (number.strip(),quantity,required,notes,oid))
         conn.commit()
     except BaseException:
