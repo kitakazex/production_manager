@@ -92,8 +92,9 @@ def check_progress_preserved(data, previous, *, correction=False):
         empty = '未手配' if k == 'status' else ''
         if _normalized(k, old.get(k)) != empty and _normalized(k, merged.get(k)) == empty:
             changed.append(k)
-    states = ('未手配','発注済','納入済','入庫済','出庫済')
+    states = ('未手配','発注済','納入済','検査済','入庫済','出庫準備','出庫済')
     a,b = (_normalized('status', r.get('status')) for r in (old,merged))
+    a,b = ('入庫済' if x in ('入庫確認済','入庫','入庫済（確認）') else x for x in (a,b))
     if a in states and b in states and states.index(b) < states.index(a):
         changed.append('status')
     if changed:

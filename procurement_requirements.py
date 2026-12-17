@@ -11,8 +11,8 @@ def search_requirements(conn, *, production_no='', series='', assembly='', part=
     sql = '''SELECT pt.id, po.id, po.production_no, po.series, po.assembly_process,
         pt.part_no, pt.part_name, pt.quantity, pt.drawing_no, pt.material,
         po.parts_completion_date, po.state, l.master_id,
-        (SELECT COUNT(*) FROM procurements pr WHERE pr.part_id=pt.id),
-        (SELECT COUNT(*) FROM procurements pr WHERE pr.part_id=pt.id AND pr.status <> '未手配')
+        (SELECT COUNT(*) FROM procurements pr WHERE pr.part_id=pt.id AND pr.is_additional=0),
+        (SELECT COUNT(*) FROM procurements pr WHERE pr.part_id=pt.id AND pr.is_additional=0 AND pr.status <> '未手配')
         FROM parts pt JOIN production_orders po ON po.id=pt.production_order_id
         LEFT JOIN assembly_plan_master_links l ON l.production_order_id=po.id
         WHERE 1=1'''

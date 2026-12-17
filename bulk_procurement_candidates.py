@@ -34,9 +34,9 @@ def unavailable_requirements(conn, *, exclude_bulk_id=None):
     if 'bulk_procurement_demands' in tables and 'bulk_procurement_orders' in tables:
         for pid, number in conn.execute('SELECT d.part_id,o.order_no FROM bulk_procurement_demands d JOIN bulk_procurement_orders o ON o.id=d.bulk_order_id WHERE (? IS NULL OR o.id<>?)', (exclude_bulk_id,exclude_bulk_id)):
             blocked[pid] = f'まとめ手配登録済み：{number}'
-    for (pid,) in conn.execute("""SELECT DISTINCT part_id FROM procurements WHERE
+    for (pid,) in conn.execute("""SELECT DISTINCT part_id FROM procurements WHERE is_additional=0 AND (
         status <> '未手配' OR COALESCE(issue_date,'')<>'' OR COALESCE(actual_received_date,'')<>''
-        OR COALESCE(requested_due_date,'')<>'' OR COALESCE(response_due_date,'')<>''"""):
+        OR COALESCE(requested_due_date,'')<>'' OR COALESCE(response_due_date,'')<>'')"""):
         blocked.setdefault(pid, '個別手配の指示・回答・実績があります。')
     if 'manufacturing_steps' in tables:
         for (pid,) in conn.execute("SELECT DISTINCT part_id FROM manufacturing_steps WHERE progress_percent>0 OR completed_on IS NOT NULL OR COALESCE(work_state,'未着手')<>'未着手'"):

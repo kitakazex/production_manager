@@ -55,7 +55,10 @@ def list_handoffs(conn, from_operation_id):
         WHERE from_operation_id=? AND deleted_at IS NULL ORDER BY id''', (from_operation_id,)).fetchall()
 
 
-def register_handoff(conn, from_operation_id, handed_on, handed_qty):
+def register_handoff(conn, from_operation_id, handed_on, handed_qty, *, caller_transaction=False):
+    from contextlib import nullcontext
+    if caller_transaction and not conn.in_transaction:
+        raise WorkOrderHandoffError("更新トランザクションが必要です")
     from work_order_quantities import quantity_totals
     try:
         if not isinstance(handed_on, str) or date.fromisoformat(handed_on).isoformat() != handed_on:
@@ -64,7 +67,9 @@ def register_handoff(conn, from_operation_id, handed_on, handed_qty):
         raise WorkOrderHandoffError('引渡日はYYYY-MM-DD形式で指定してください') from None
     if type(handed_qty) is not int or handed_qty <= 0:
         raise WorkOrderHandoffError('引渡数量には1以上の整数を指定してください')
-    with conn:
+    with (nullcontext() if caller_transaction else conn):
+        from progress_logistics import require_open_operation
+        require_open_operation(conn,from_operation_id,WorkOrderHandoffError)
         nxt = next_operation(conn, from_operation_id)
         if nxt is None:
             raise WorkOrderHandoffError('後続工程がありません。最終成果物の引渡しは納品実績から登録してください')
@@ -117,6 +122,8 @@ def update_handoff(conn, record_id, handed_on, handed_qty):
     _validate_handoff_values(handed_on, handed_qty)
     with conn:
         row = _handoff_record(conn, record_id)
+        from progress_logistics import require_open_operation
+        require_open_operation(conn,row[1],WorkOrderHandoffError)
         new_total = handoff_total(conn, row[1]) - row[4] + handed_qty
         _check_handoff_change(conn, row, new_total)
         if (handed_on, handed_qty) == (row[3], row[4]):
@@ -134,6 +141,8 @@ def update_handoff(conn, record_id, handed_on, handed_qty):
 def delete_handoff(conn, record_id):
     with conn:
         row = _handoff_record(conn, record_id)
+        from progress_logistics import require_open_operation
+        require_open_operation(conn,row[1],WorkOrderHandoffError)
         new_total = handoff_total(conn, row[1]) - row[4]
         _check_handoff_change(conn, row, new_total)
         timestamp = datetime.now().isoformat(timespec='seconds')

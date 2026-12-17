@@ -83,7 +83,7 @@ def preceding_operation(conn, operation_id):
 
 
 def available_input_quantity(conn, operation_id):
-    """この工程で追加処理できる上限。先頭工程は指示数量、後続は前工程良品数。
+    """この工程で追加処理できる上限。先頭工程は指示数量、後続は前工程良品数と実引渡数の小さい方。
 
     既存の実績を自動修正しない。矛盾がある場合は負の残量を返す。
     """
@@ -96,13 +96,7 @@ def available_input_quantity(conn, operation_id):
     ceiling = quantity_totals(conn, prev[0])[1] if prev else op[0]
     if prev:
         from work_order_handoffs import received_total
-        handed = received_total(conn, operation_id)
-        if handed:
-            ceiling = min(ceiling, handed)
-        else:
-            previous_state = conn.execute('SELECT work_state FROM mes_work_order_operations WHERE id=?', (prev[0],)).fetchone()[0]
-            if previous_state != '完了':
-                ceiling = 0
+        ceiling = min(ceiling, received_total(conn, operation_id))
     # 全工程に対して製作指示数量の上限も維持する
     ceiling = min(ceiling, op[0])
     return ceiling - quantity_totals(conn, operation_id)[0]
@@ -121,7 +115,10 @@ def list_quantity_inconsistencies(conn, work_order_id):
     return conflicts
 
 
-def register_quantity_record(conn, operation_id, recorded_on, processed_qty, good_qty, defective_qty, handoff_qty=0):
+def register_quantity_record(conn, operation_id, recorded_on, processed_qty, good_qty, defective_qty, handoff_qty=0, *, caller_transaction=False):
+    from contextlib import nullcontext
+    if caller_transaction and not conn.in_transaction:
+        raise WorkOrderQuantityError("更新トランザクションが必要です")
     op = conn.execute("""SELECT o.id, o.work_state, w.planned_quantity
                          FROM mes_work_order_operations o
                          JOIN mes_work_orders w ON w.id=o.work_order_id
@@ -143,7 +140,9 @@ def register_quantity_record(conn, operation_id, recorded_on, processed_qty, goo
         raise WorkOrderQuantityError('処理数は良品数と不良数の合計にしてください')
     if type(handoff_qty) is not int or handoff_qty < 0:
         raise WorkOrderQuantityError('同時引渡数量は0以上の整数で指定してください')
-    with conn:
+    with (nullcontext() if caller_transaction else conn):
+        from progress_logistics import require_open_operation
+        require_open_operation(conn,operation_id,WorkOrderQuantityError)
         current = quantity_totals(conn, operation_id)[0]
         if current + processed_qty > op[2]:
             raise WorkOrderQuantityError('累計処理数が製作指示数量を超えます（再加工の再投入は未対応）')
@@ -151,13 +150,7 @@ def register_quantity_record(conn, operation_id, recorded_on, processed_qty, goo
         if previous is not None:
             allowed = quantity_totals(conn, previous[0])[1]
             from work_order_handoffs import received_total
-            handed = received_total(conn, operation_id)
-            if handed:
-                allowed = min(allowed, handed)
-            else:
-                prev_state = conn.execute('SELECT work_state FROM mes_work_order_operations WHERE id=?', (previous[0],)).fetchone()[0]
-                if prev_state != '完了':
-                    allowed = 0
+            allowed = min(allowed, received_total(conn, operation_id))
             if current + processed_qty > allowed:
                 raise WorkOrderQuantityError(
                     f'登録できません。前工程（{previous[1]}）の累計良品数は{allowed}個、'
@@ -179,7 +172,7 @@ def register_quantity_record(conn, operation_id, recorded_on, processed_qty, goo
         if handoff_qty:
             from work_order_handoffs import register_handoff, WorkOrderHandoffError
             try:
-                register_handoff(conn, operation_id, recorded_on, handoff_qty)
+                register_handoff(conn, operation_id, recorded_on, handoff_qty, caller_transaction=caller_transaction)
             except WorkOrderHandoffError as exc:
                 raise WorkOrderQuantityError(str(exc)) from None
         return record_id
@@ -204,6 +197,8 @@ def update_quantity_record(conn, record_id, recorded_on, processed_qty, good_qty
         raise WorkOrderQuantityError('処理数は良品数と不良数の合計にしてください')
 
     op_id = old[1]
+    from progress_logistics import require_open_operation
+    require_open_operation(conn,op_id,WorkOrderQuantityError)
     order = conn.execute("""SELECT w.planned_quantity, o.work_order_id, o.process_order
         FROM mes_work_order_operations o JOIN mes_work_orders w ON w.id=o.work_order_id
         WHERE o.id=?""", (op_id,)).fetchone()
@@ -272,6 +267,8 @@ def delete_quantity_record(conn, record_id):
                               WHERE id=? AND deleted_at IS NULL""", (record_id,)).fetchone()
         if old is None:
             raise WorkOrderQuantityError('削除対象の数量実績がありません（削除済みの可能性があります）')
+        from progress_logistics import require_open_operation
+        require_open_operation(conn,old[1],WorkOrderQuantityError)
         op = conn.execute("""SELECT work_order_id, process_order FROM mes_work_order_operations
                               WHERE id=?""", (old[1],)).fetchone()
         if op is None:

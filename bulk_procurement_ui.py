@@ -25,7 +25,7 @@ class DraftDialog(QDialog):
 def show_candidates(parent, conn):
     dlg=DraftDialog(parent); dlg.setWindowTitle('まとめ手配候補の選択'); dlg.resize(1100,650)
     root=QVBoxLayout(dlg)
-    note=QLabel('部品表の必要数量を比較します。残所要量・設備能力・引当は未計算です。検討案の保存と正式なまとめ手配計画の登録は別操作です。発注・製作指示・引当は未接続です。計画解除履歴は参考情報です（マウスを合わせると詳細を表示）。'); note.setWordWrap(True); root.addWidget(note)
+    note=QLabel('部品表の通常必要数量を比較します。追加手配の数量・状態は集約せず、別経路として保持します。残所要量・設備能力・引当は未計算です。検討案の保存と正式なまとめ手配計画の登録は別操作です。発注・製作指示・引当は未接続です。計画解除履歴は参考情報です（マウスを合わせると詳細を表示）。'); note.setWordWrap(True); root.addWidget(note)
     drafts=QComboBox(); draft_name=QLineEdit(); draft_name.setPlaceholderText('検討案名')
     read=QPushButton('読込'); new=QPushButton('新規保存'); update=QPushButton('上書き保存'); update.setEnabled(False)
     rename=QPushButton('名称変更'); remove=QPushButton('削除')
@@ -36,7 +36,7 @@ def show_candidates(parent, conn):
     search=QLineEdit(); search.setPlaceholderText('品番の部分一致'); combo=QComboBox()
     bar=QHBoxLayout(); bar.addWidget(QLabel('品番検索')); bar.addWidget(search); bar.addWidget(combo,1); root.addLayout(bar)
     bar=QHBoxLayout(); minimum=QSpinBox(); minimum.setRange(0,2147483647); minimum.setSpecialValueText('未設定'); save=QPushButton('最小個数を保存'); standard=QLabel(); bar.addWidget(QLabel('最小まとめ手配個数')); bar.addWidget(minimum); bar.addWidget(save); bar.addWidget(standard,1); root.addLayout(bar)
-    table=HistoryTooltipTable(0,9,history_column=8); table.setHorizontalHeaderLabels(['選択','製番','組立工程','必要数量','部品集結日','納品期限','未手配以外の工程数','選択可否・手配先','計画解除履歴']); table.setEditTriggers(QAbstractItemView.NoEditTriggers); table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive); root.addWidget(table,1)
+    table=HistoryTooltipTable(0,9,history_column=8); table.setHorizontalHeaderLabels(['選択','製番','組立工程','必要数量','部品集結日','納品期限','通常手配の進行工程数','選択可否・手配先','計画解除履歴']); table.setEditTriggers(QAbstractItemView.NoEditTriggers); table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive); root.addWidget(table,1)
     bar=QHBoxLayout(); select=QPushButton('全件選択'); clear=QPushButton('全選択解除'); bar.addWidget(select); bar.addWidget(clear); bar.addStretch(); root.addLayout(bar)
     bar=QHBoxLayout(); start=QDateEdit(QDate.currentDate()); start.setCalendarPopup(True); start.setDisplayFormat('yyyy/MM/dd'); duration=QSpinBox(); duration.setRange(0,36500); duration.setSpecialValueText('未確認'); bar.addWidget(QLabel('生産可能開始日')); bar.addWidget(start); bar.addWidget(QLabel('選択数量の必要稼働日数')); bar.addWidget(duration); root.addLayout(bar)
     conditions=QLabel(); conditions.setWordWrap(True); root.addWidget(conditions)
@@ -309,7 +309,7 @@ def show_edit_plan(parent,conn,oid):
     blocked=unavailable_requirements(conn,exclude_bulk_id=oid)
     dlg=QDialog(parent); dlg.setWindowTitle('まとめ手配構成編集：'+order['order_no']); dlg.resize(1050,600)
     root=QVBoxLayout(dlg)
-    note=QLabel(f"品番：{order['part_no']} ／ 現計画：{order['quantity']}個 ／ 必要日数：{order['duration']}日。確定まで元計画は維持します。実発注・実績は変更しません。計画解除履歴は参考情報です（マウスを合わせると詳細を表示）。"); note.setWordWrap(True); root.addWidget(note)
+    note=QLabel(f"品番：{order['part_no']} ／ 現計画：{order['quantity']}個 ／ 必要日数：{order['duration']}日。確定まで元計画は維持します。追加手配は集約せず別経路として保持します。実発注・実績は変更しません。計画解除履歴は参考情報です（マウスを合わせると詳細を表示）。"); note.setWordWrap(True); root.addWidget(note)
     table=HistoryTooltipTable(len(rows),8,history_column=7); table.setHorizontalHeaderLabels(['選択','製番','組立工程','必要数量','集結日','旧構成','選択可否','計画解除履歴']); table.setEditTriggers(QAbstractItemView.NoEditTriggers); root.addWidget(table)
     checks=[]
     releases=released_requirement_history(conn, [(r[0],r[2],r[4],r[5]) for r in rows])

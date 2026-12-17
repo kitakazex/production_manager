@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 from assembly_master_store import (
     list_assembly_masters, save_assembly_master, delete_assembly_master,
-    format_assembly_master_id, save_schedule_batch,
+    format_assembly_master_id, save_schedule_batch, ASSEMBLY_KINDS, save_assembly_supply,
 )
 
 
@@ -100,16 +100,17 @@ class AssemblyMastersWidget(QWidget):
         edit = QPushButton('編集')
         delete = QPushButton('削除')
         batch = QPushButton('日程設定の一括編集')
+        supply = QPushButton('組立区分・供給先を設定…')
         csv_import = QPushButton('CSV・XLSX取り込み')
         paste_import = QPushButton('Excel貼り付け')
-        for button, kind in ((add, 'primary'), (edit, 'normal'), (batch, 'normal'), (csv_import, 'normal'), (paste_import, 'normal'), (delete, 'danger')):
+        for button, kind in ((add, 'primary'), (edit, 'normal'), (supply, 'primary'), (batch, 'normal'), (csv_import, 'normal'), (paste_import, 'normal'), (delete, 'danger')):
             button.setMinimumHeight(34)
             button.setProperty('mesKind', kind)
             buttons.addWidget(button)
         buttons.addStretch()
         layout.addLayout(buttons)
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(['工程ID', '機種', '標準工程順', '工程名', '標準組立LT（日）', '集結→出庫（日）', '出庫LT（日）', '出庫→組立（日）', '備考'])
+        self.table = QTableWidget(0, 11)
+        self.table.setHorizontalHeaderLabels(['工程ID', '機種', '標準工程順', '工程名', '組立区分', '供給先Assy', '標準組立LT（日）', '集結→出庫（日）', '出庫LT（日）', '出庫→組立（日）', '備考'])
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -119,6 +120,7 @@ class AssemblyMastersWidget(QWidget):
         add.clicked.connect(self.add_item)
         edit.clicked.connect(self.edit_item)
         batch.clicked.connect(self.edit_schedule_batch)
+        supply.clicked.connect(self.edit_supply)
         csv_import.clicked.connect(self.import_csv)
         paste_import.clicked.connect(self.import_paste)
         delete.clicked.connect(self.delete_item)
@@ -132,9 +134,12 @@ class AssemblyMastersWidget(QWidget):
         old_id = self.selected_id()
         rows = list_assembly_masters(self.db.conn)
         self.table.setRowCount(len(rows))
+        by_id = {r['id']: r for r in rows}
         for i, r in enumerate(rows):
+            dest = by_id.get(r['supply_to_master_id'])
+            destination = f"{format_assembly_master_id(dest['id'])} / {dest['process_name']}" if dest else ('未設定' if r['assembly_kind'] == 'Sub Assy' else '—')
             values = [format_assembly_master_id(r['id']), r['series'], r['process_order'],
-                      r['process_name'], r['lead_time_days'], *[r[k] if r[k] is not None else '未設定' for k in ('collection_gap_days', 'issue_lead_days', 'assembly_gap_days')], r['notes']]
+                      r['process_name'], r['assembly_kind'] or '未設定', destination, r['lead_time_days'], *[r[k] if r[k] is not None else '未設定' for k in ('collection_gap_days', 'issue_lead_days', 'assembly_gap_days')], r['notes']]
             for j, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
                 item.setData(Qt.UserRole, r['id'])
@@ -165,6 +170,50 @@ class AssemblyMastersWidget(QWidget):
             QMessageBox.warning(self, '登録エラー', '組立工程マスタを保存できませんでした。\n' + str(exc))
             return
         self.on_change()
+
+    def edit_supply(self):
+        item_id = self.selected_id()
+        rows = list_assembly_masters(self.db.conn)
+        row = next((r for r in rows if r['id'] == item_id), None)
+        if row is None:
+            QMessageBox.information(self, '組立区分', '組立工程を選択してください。')
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle('組立区分・供給先設定')
+        form = QFormLayout(dlg)
+        form.addRow('対象工程', QLabel(f"{row['series']} / {format_assembly_master_id(item_id)} / {row['process_name']}"))
+        kind = QComboBox()
+        kind.addItem('未設定', None)
+        for value in ASSEMBLY_KINDS:
+            kind.addItem(value, value)
+        kind.setCurrentIndex(max(0, kind.findData(row['assembly_kind'])))
+        target = QComboBox()
+        target.addItem('未設定', None)
+        for candidate in rows:
+            if (candidate['series'] == row['series'] and candidate['id'] != item_id and
+                    candidate['assembly_kind'] == 'Assy' and candidate['process_order'] > row['process_order']):
+                target.addItem(f"{format_assembly_master_id(candidate['id'])} / 工程順 {candidate['process_order']} / {candidate['process_name']}", candidate['id'])
+        target.setCurrentIndex(max(0, target.findData(row['supply_to_master_id'])))
+        def sync_target(*_):
+            target.setEnabled(kind.currentData() == 'Sub Assy')
+        kind.currentIndexChanged.connect(sync_target)
+        sync_target()
+        form.addRow('組立区分', kind)
+        form.addRow('供給先Assy', target)
+        note = QLabel('供給先候補は、同じ機種で工程順が後のAssyです。先に供給先をAssyとして登録してください。')
+        note.setWordWrap(True); form.addRow(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        def save():
+            try:
+                save_assembly_supply(self.db.conn, item_id, kind.currentData(),
+                    target.currentData() if kind.currentData() == 'Sub Assy' else None,
+                    expected=(row['assembly_kind'], row['supply_to_master_id']))
+            except (ValueError, sqlite3.Error) as exc:
+                QMessageBox.warning(dlg, '供給設定', str(exc)); return
+            dlg.accept()
+        buttons.accepted.connect(save); buttons.rejected.connect(dlg.reject); form.addRow(buttons)
+        if dlg.exec() == QDialog.Accepted:
+            self.on_change()
 
     def import_csv(self):
         path, _ = QFileDialog.getOpenFileName(self, '組立工程マスタファイルを選択', '', '表形式ファイル (*.csv *.xlsx)')
@@ -320,5 +369,8 @@ class AssemblyMastersWidget(QWidget):
             return
         if QMessageBox.question(self, '削除確認',
               '選択した組立工程マスタを削除しますか？\n既存の生産計画は変更しません。') == QMessageBox.Yes:
-            delete_assembly_master(self.db.conn, item_id)
+            try:
+                delete_assembly_master(self.db.conn, item_id)
+            except (ValueError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, '削除できません', str(exc)); return
             self.on_change()

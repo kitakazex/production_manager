@@ -2,7 +2,7 @@
 import sqlite3
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QComboBox, QLabel,
     QLineEdit, QSpinBox, QPlainTextEdit, QDialogButtonBox, QMessageBox, QPushButton)
-from work_order_issue import supply_choices, issue_from_supply, FULLY_ISSUED, issue_status
+from work_order_issue import supply_choices, issue_from_supply, FULLY_ISSUED, issue_status, suggest_work_order_number
 from work_order_sources import SourceError
 from issue_recovery import repair_steps
 
@@ -27,7 +27,7 @@ def show_issue_dialog(parent, conn, selection, *, edit_step=None, add_step=None)
     repair = QComboBox(); form.addRow('修正対象工程', repair)
     edit = QPushButton('選択工程を編集'); form.addRow('', edit)
     add = QPushButton('手配工程を登録'); form.addRow('', add)
-    number = QLineEdit(); form.addRow('製作指示番号', number)
+    number = QLineEdit(suggest_work_order_number(conn)); form.addRow('製作指示番号（変更可能）', number)
     quantity = QSpinBox(); quantity.setRange(1, 999999999); form.addRow('指示数量', quantity)
     notes = QPlainTextEdit(); notes.setMaximumHeight(85); form.addRow('備考', notes)
     preview = QPlainTextEdit(); preview.setReadOnly(True); layout.addWidget(preview, 1)
@@ -38,16 +38,14 @@ def show_issue_dialog(parent, conn, selection, *, edit_step=None, add_step=None)
     result = []
     def refresh(*_, keep_quantity=False):
         key, source, remaining, ops, error = choices[combo.currentIndex()]
-        previous = quantity.value()
-        quantity.setMinimum(0 if error else 1)
-        quantity.setMaximum(0 if error else max(1,min(remaining,999999999)))
-        quantity.setValue(min(previous,quantity.maximum()) if keep_quantity else quantity.maximum())
+        quantity.setRange(0 if error else remaining, 0 if error else remaining)
+        quantity.setValue(0 if error else remaining)
         repair.clear()
         if error != FULLY_ISSUED:
             for pid, label in repair_steps(key, source, conn=conn): repair.addItem(label, pid)
         edit.setEnabled(bool(edit_step and repair.count() and repair.currentData() is not None))
         add.setEnabled(bool(add_step and key.kind == 'individual' and source is None and error == '対象の手配工程が存在しません。'))
-        quantity.setEnabled(not error)
+        quantity.setEnabled(False)
         lines = []
         if source:
             lines += [f"製番：{source.get('production_no',source.get('order_no',''))}　組立工程：{source.get('assembly_process','まとめ手配')}",
@@ -60,6 +58,7 @@ def show_issue_dialog(parent, conn, selection, *, edit_step=None, add_step=None)
                 lines.append('まとめ手配工程は現段階では参照のみです。元の手配情報またはマスタを確認してください。')
             elif source:
                 lines.append('修正対象工程を選択し「選択工程を編集」で元の手配情報を修正できます。')
+        lines.append('指示数量は手配数量の全数です。部分加工・分納は実績で管理してください。')
         lines.append('加工実績や手配状態は発行だけでは更新しません。')
         preview.setPlainText('\n'.join(lines)); issue.setEnabled(not error and bool(number.text().strip()))
     def update_enabled():
