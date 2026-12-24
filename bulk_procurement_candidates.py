@@ -50,6 +50,30 @@ def unavailable_requirements(conn, *, exclude_bulk_id=None):
     return blocked
 
 
+def selectable_requirement(row, blocked):
+    """Ordinary demand eligibility shared by the candidate list and row checkbox."""
+    return (row[0] not in blocked and not row[14] and row[11] not in ('完了','保留')
+            and type(row[7]) is int and row[7] > 0)
+
+
+def candidate_part_numbers(rows, blocked, search='', *, candidates_only=True):
+    """Preselect compatible, eligible demands across serials; not formal approval.
+
+    Quantity threshold, calendar and required days remain the explicit evaluation.
+    A missing minimum or date must not hide a part before the user can set it.
+    """
+    from collections import defaultdict
+    term = search.strip().casefold()
+    matched = [r for r in rows if term in r[5].casefold()]
+    if not candidates_only:
+        return sorted({r[5] for r in matched})
+    by_spec = defaultdict(set)
+    for row in matched:
+        if selectable_requirement(row, blocked):
+            by_spec[(row[5], row[8], row[9])].add(row[2])
+    return sorted({key[0] for key, serials in by_spec.items() if len(serials) >= 2})
+
+
 def evaluate(rows, minimum, earliest_start, duration, calendar):
     """Rows are search_requirements tuples. Duration is user-confirmed for total quantity."""
     if not rows or len({r[0] for r in rows}) != len(rows) or len({r[5] for r in rows}) != 1:

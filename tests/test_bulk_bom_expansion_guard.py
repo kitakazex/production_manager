@@ -57,3 +57,10 @@ class BulkBomExpansionGuardTests(unittest.TestCase):
         before=self.snapshot()
         with self.assertRaises(ExpansionError): apply_expansion(self.c,[expected])
         self.assertEqual(before,self.snapshot())
+
+    def test_item_master_completes_new_bom_row_only(self):
+        from item_master import save_item
+        self.c.commit()
+        save_item(self.c,'NEW','標準品名','SS400')
+        self.assertEqual(self.import_rows(self.row(part_no='NEW',quantity=3)),(1,[]))
+        self.assertEqual(tuple(self.c.execute("SELECT part_name,material FROM parts WHERE part_no='NEW'").fetchone()),('標準品名','SS400'))

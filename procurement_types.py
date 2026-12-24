@@ -44,9 +44,7 @@ def validate_new_step(value: str | None, process: str | None, *, allow_unset: bo
     """Validate a new/explicitly edited definition; never erase historical content."""
     info = inspect_type(value)
     if process is not None and not isinstance(process, str):
-        raise ValueError('製作工程は文字列で指定してください。')
+        raise ValueError('加工内容は文字列で指定してください。')
     if info.state == 'unset' and allow_unset:
         return
     owner_kind(value)
-    if value == '部品購入' and process and process.strip():
-        raise ValueError('部品購入には製作工程を指定しません。')

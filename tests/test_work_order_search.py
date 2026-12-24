@@ -1,6 +1,6 @@
 import unittest
 import sqlite3
-from work_order_search import filter_work_orders, source_part_names
+from work_order_search import filter_work_orders, source_part_names, display_part_names
 
 
 class WorkOrderSearchTests(unittest.TestCase):
@@ -38,3 +38,26 @@ class WorkOrderSearchTests(unittest.TestCase):
             before = c.total_changes
             self.assertEqual(source_part_names(c), {1:['A'],2:['B','C'],3:['B'],4:['B','C']})
             self.assertEqual(c.total_changes, before)
+
+
+class WorkOrderNameDisplayTests(unittest.TestCase):
+    def test_missing_and_blank_names(self):
+        self.assertEqual(display_part_names([]), '—')
+        self.assertEqual(display_part_names([None, '', '  ']), '—')
+
+    def test_bulk_names_are_deduplicated_and_stable(self):
+        self.assertEqual(display_part_names(['軸', 'ブラケット', '軸', ' 軸 ']), 'ブラケット、軸')
+
+    def test_master_reference_only_when_source_name_missing(self):
+        from item_master import ensure_item_master, save_item
+        with sqlite3.connect(':memory:') as c:
+            c.executescript("""CREATE TABLE mes_work_orders(id,part_no);
+            CREATE TABLE mes_work_order_sources(work_order_id,kind,part_id,bulk_order_id);
+            CREATE TABLE parts(id,part_name);
+            CREATE TABLE bulk_procurement_demands(bulk_order_id,part_id);
+            INSERT INTO mes_work_orders VALUES(1,'P'),(2,'P');
+            INSERT INTO parts VALUES(1,'既存実績名');
+            INSERT INTO mes_work_order_sources VALUES(1,'individual',1,NULL);""")
+            ensure_item_master(c)
+            save_item(c,'P','標準品名')
+            self.assertEqual(source_part_names(c),{1:['既存実績名'],2:['標準品名']})

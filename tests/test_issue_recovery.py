@@ -12,7 +12,7 @@ class IssueRecoveryTests(unittest.TestCase):
         self.assertIn('変更候補：部品購入', rows[0][1])
         self.assertIn('担当未設定', rows[0][1])
         self.assertIn('手配区分未設定', rows[1][1])
-        self.assertIn('製作工程未入力', rows[1][1])
+        self.assertIn('加工内容未入力', rows[1][1])
         self.assertEqual(source['steps'][0]['procurement_type'], '材料')
 
     def test_additional_identity(self):
@@ -23,7 +23,7 @@ class IssueRecoveryTests(unittest.TestCase):
         for key in (SourceKey('bulk', 2), SourceKey('bulk_additional', 3)):
             rows = repair_steps(key, {'steps': [[10, '部品購入', '', 'A']]})
             self.assertIsNone(rows[0][0])
-            self.assertNotIn('製作工程未入力', rows[0][1])
+            self.assertNotIn('加工内容未入力', rows[0][1])
             self.assertNotIn('後続対応', rows[0][1])
 
     def test_missing_source(self):

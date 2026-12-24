@@ -72,10 +72,11 @@ def _validate_master_supply(conn, item_id, series, process_order, kind, target_i
             raise ValueError('この工程へのSub Assy供給設定があります。先に供給元の設定を見直してください。')
 
 
-def save_assembly_supply(conn, item_id, kind, target_id, *, expected=None):
+def save_assembly_supply(conn, item_id, kind, target_id, *, expected=None, _manage_transaction=True):
     """Update classification and destination together; do not touch production plans."""
-    with conn:
-        conn.execute('BEGIN IMMEDIATE')
+    with (conn if _manage_transaction else nullcontext()):
+        if _manage_transaction:
+            conn.execute('BEGIN IMMEDIATE')
         row = conn.execute('SELECT series,process_order,assembly_kind,supply_to_master_id FROM assembly_process_masters WHERE id=?',(item_id,)).fetchone()
         if row is None:
             raise ValueError('組立工程マスタが見つかりません。')

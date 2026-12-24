@@ -1,5 +1,6 @@
 """Legacy BOM import: preserve active bulk demand identities and snapshots."""
 from datetime import datetime
+from item_master import fill_item_fields
 from procurement_conflicts import active_bulk_number, check_part_progress_for_removal, ProcurementConflict
 
 def upsert_bom_rows(conn, rows, source_file, normalize_assembly_process, parse_date, statuses):
@@ -122,6 +123,7 @@ def _upsert_bom_rows(conn, rows, source_file, normalize_assembly_process, parse_
                  str(row.get("notes") or "").strip(), now, part["id"]),
             )
         else:
+            name, material = fill_item_fields(conn, part_no, str(row.get("part_name") or "").strip(), str(row.get("material") or "").strip())
             cur = conn.execute(
                 """
                 INSERT INTO parts (
@@ -129,9 +131,9 @@ def _upsert_bom_rows(conn, rows, source_file, normalize_assembly_process, parse_
                     drawing_no, material, notes, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (order["id"], part_no, str(row.get("part_name") or "").strip(),
+                (order["id"], part_no, name,
                  quantity, str(row.get("drawing_no") or "").strip(),
-                 str(row.get("material") or "").strip(),
+                 material,
                  str(row.get("notes") or "").strip(), now, now),
             )
             part = {"id": cur.lastrowid}

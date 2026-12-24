@@ -7,6 +7,7 @@ from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox,
     QHBoxLayout, QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QHeaderView, QAbstractItemView)
+from item_master import get_item
 from manual_part_entry import FIELDS, PartEntryError, preview_parts, insert_parts
 
 
@@ -58,12 +59,12 @@ def show_manual_part_entry(parent, db, initial_order_id=None, initial_prod=None,
         if len(matches)==1: target.setCurrentIndex(matches[0])
     layout.addWidget(QLabel('登録先：製番／組立工程')); layout.addWidget(target)
     table = PasteTable(8, len(FIELDS))
-    table.setHorizontalHeaderLabels(['品番','品名','個数','図番','材質','理由・備考'])
+    table.setHorizontalHeaderLabels(['品番','品名','数量','図番','材質','備考'])
     table.setSelectionMode(QAbstractItemView.ExtendedSelection)
     table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
     for i, width in enumerate((150,200,80,140,120,240)): table.setColumnWidth(i,width)
     table.setAlternatingRowColors(True)
-    layout.addWidget(QLabel('品番・個数は必須。Excelからセル範囲をコピーし、開始セルを選んで Ctrl+V。'))
+    layout.addWidget(QLabel('品番・数量は必須。品名・材質の空欄は品目マスタで補完します。Excelから Ctrl+V できます。'))
     layout.addWidget(table,1)
     bar = QHBoxLayout(); add = QPushButton('行追加'); delete = QPushButton('選択行削除'); paste = QPushButton('貼り付け'); lookup = QPushButton('既存品番の情報を参照')
     add.clicked.connect(lambda: table.insertRow(table.rowCount()))
@@ -78,6 +79,13 @@ def show_manual_part_entry(parent, db, initial_order_id=None, initial_prod=None,
             item = table.item(i,0)
             no = item.text().strip() if item else ''
             if not no: continue
+            master = get_item(db.conn,no)
+            if master:
+                for j,v in ((1,master[1]),(4,master[2])):
+                    old=table.item(i,j)
+                    if (not old or not old.text().strip()) and v:
+                        table.setItem(i,j,QTableWidgetItem(str(v)))
+                continue
             matches = db.conn.execute('SELECT DISTINCT part_name,drawing_no,material FROM parts WHERE part_no=?',(no,)).fetchall()
             if len(matches) != 1:
                 unresolved.append(str(i+1)); continue
@@ -114,7 +122,7 @@ def show_manual_part_entry(parent, db, initial_order_id=None, initial_prod=None,
             review = QDialog(dlg); review.setWindowTitle('登録内容の確認'); review.resize(850,500)
             vl = QVBoxLayout(review)
             vl.addWidget(QLabel(f'{target.currentText()}：登録可能 {len(valid)}件、対象外 {len(errors)}件'))
-            preview = QTableWidget(len(valid),7); preview.setHorizontalHeaderLabels(['入力行','品番','品名','個数','図番','材質','理由・備考'])
+            preview = QTableWidget(len(valid),7); preview.setHorizontalHeaderLabels(['入力行','品番','品名','数量','図番','材質','備考'])
             preview.setEditTriggers(QAbstractItemView.NoEditTriggers)
             for i,(line,values) in enumerate(valid):
                 for j,v in enumerate((line,*values)): preview.setItem(i,j,QTableWidgetItem(str(v)))

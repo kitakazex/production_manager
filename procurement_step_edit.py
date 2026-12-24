@@ -1,5 +1,5 @@
 """UI policy for editing individual procurement steps (no data migration)."""
-from procurement_types import PROCUREMENT_TYPES, inspect_type, validate_new_step, manufacturing_process_enabled
+from procurement_types import PROCUREMENT_TYPES, inspect_type, validate_new_step
 
 
 def edit_choices(original=None, master_values=None):
@@ -17,30 +17,27 @@ def edit_choices(original=None, master_values=None):
 
 
 def process_editable(selected):
-    # Preserve existing planning flexibility for unset and historical types.
-    return manufacturing_process_enabled(selected) if selected in PROCUREMENT_TYPES else True
+    # Processing content is editable independently of procurement classification.
+    return True
 
 
 def edited_definition(selected, details, original_type=None, original_details=None):
     """Return stored values, preserving unchanged historical text verbatim."""
     if selected not in ('', *PROCUREMENT_TYPES) and selected != original_type:
         raise ValueError('手配区分を選択してください。')
-    if selected == '部品購入':
-        # An existing anomalous record is not silently rewritten by an unrelated edit.
-        if original_type == selected:
-            return selected, original_details or ''
-        validate_new_step(selected, '')
-        return selected, ''
     details = details if details == original_details else details.strip()
     if selected in PROCUREMENT_TYPES:
         validate_new_step(selected, details)
     return selected, details
 
 
-def progress_tree_status_choices(values, current):
+def progress_tree_status_choices(values, current, *, linked_intermediate=False):
     """Logistics issue is reported in Work Orders, not this planning editor.
     An already-issued row can still be edited without rewriting its status.
     """
+    if linked_intermediate:
+        # Historical intermediate receipts remain visible, not newly assignable.
+        return list(dict.fromkeys(('未手配','発注済',current))) if current in ('未手配','発注済') else [current]
     restricted = ('出庫準備','出庫済')
     if current in restricted:
         return [current]

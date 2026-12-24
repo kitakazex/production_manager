@@ -38,7 +38,7 @@ class LogisticsTests(unittest.TestCase):
         for create in (create_work_order_quantity_tables,create_work_order_handoff_tables,create_work_order_delivery_tables): create(self.c)
         with self.c:
             self.c.execute('UPDATE parts SET quantity=10 WHERE id=2')
-            self.c.execute("INSERT INTO procurements(part_id,process_order,procurement_type,processing_details,vendor,created_at,updated_at) VALUES(2,20,'社内製作','検査','作業区A','t','t')")
+            self.c.execute("INSERT INTO procurements(part_id,process_order,procurement_type,processing_details,vendor,created_at,updated_at,planned_start_date,due_date) VALUES(2,20,'社内製作','検査','作業区A','t','t','2026-12-13','2026-12-14')")
         self.wid=self.fixture.issue(SourceKey('individual',2))
         self.ops=[r[0] for r in self.c.execute('SELECT id FROM mes_work_order_operations WHERE work_order_id=? ORDER BY process_order',(self.wid,))]
         self.pid=final_procurement(self.c,self.wid)['id']
@@ -120,6 +120,7 @@ class LogisticsTests(unittest.TestCase):
     def test_additional_independent(self):
         self.prepare(); self.change('出庫済')
         route=self.fixture.f.add_ind()
+        with self.c: self.c.execute("UPDATE procurements SET planned_start_date='2026-12-13',due_date='2026-12-14' WHERE part_id=1 AND route_id=?",(route,))
         wid=self.fixture.issue(SourceKey('individual_additional',1,route),'ADD')
         p=final_procurement(self.c,wid)
         self.assertEqual(p['status'],'未手配')

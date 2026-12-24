@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt, QDate
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QLineEdit,QComboBox,QSpinBox,QDateEdit,QPushButton,QTableWidget,QTableWidgetItem,QAbstractItemView,QHeaderView,QMessageBox,QCheckBox,QInputDialog)
 from procurement_requirements import search_requirements, load_standard_lead_times, requirement_delivery_deadline
 from working_calendar import WorkingCalendar
-from bulk_procurement_candidates import minimum_quantity, save_minimum, evaluate, list_drafts, save_draft, load_draft, rename_draft, delete_draft, unavailable_requirements
+from bulk_procurement_candidates import minimum_quantity, save_minimum, evaluate, list_drafts, save_draft, load_draft, rename_draft, delete_draft, unavailable_requirements, selectable_requirement, candidate_part_numbers
 import sqlite3
 from bulk_procurement_orders import preview_registration, register_bulk_order, list_bulk_orders, order_details, preview_cancellation, cancel_bulk_order, list_cancelled_orders, cancellation_details
 
@@ -34,7 +34,10 @@ def show_candidates(parent, conn):
     all_rows=search_requirements(conn)
     blocked=unavailable_requirements(conn)
     search=QLineEdit(); search.setPlaceholderText('品番の部分一致'); combo=QComboBox()
-    bar=QHBoxLayout(); bar.addWidget(QLabel('品番検索')); bar.addWidget(search); bar.addWidget(combo,1); root.addLayout(bar)
+    candidate_only=QCheckBox('候補品番のみ'); candidate_only.setChecked(True)
+    candidate_only.setToolTip('未手配・選択可能で、同一図番・材質の要求が複数製番にある品番。最小個数・日程等の正式登録条件は選択後に判定します。')
+    part_count=QLabel()
+    bar=QHBoxLayout(); bar.addWidget(QLabel('品番検索')); bar.addWidget(search); bar.addWidget(combo,1); bar.addWidget(candidate_only); bar.addWidget(part_count); root.addLayout(bar)
     bar=QHBoxLayout(); minimum=QSpinBox(); minimum.setRange(0,2147483647); minimum.setSpecialValueText('未設定'); save=QPushButton('最小個数を保存'); standard=QLabel(); bar.addWidget(QLabel('最小まとめ手配個数')); bar.addWidget(minimum); bar.addWidget(save); bar.addWidget(standard,1); root.addLayout(bar)
     table=HistoryTooltipTable(0,9,history_column=8); table.setHorizontalHeaderLabels(['選択','製番','組立工程','必要数量','部品集結日','納品期限','通常手配の進行工程数','選択可否・手配先','計画解除履歴']); table.setEditTriggers(QAbstractItemView.NoEditTriggers); table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive); root.addWidget(table,1)
     bar=QHBoxLayout(); select=QPushButton('全件選択'); clear=QPushButton('全選択解除'); bar.addWidget(select); bar.addWidget(clear); bar.addStretch(); root.addLayout(bar)
@@ -54,6 +57,10 @@ def show_candidates(parent, conn):
     def calculate(*_):
         register.setEnabled(False)
         chosen=[r for r,c in zip(rows,checks) if c.isEnabled() and c.isChecked()]
+        if not combo.currentText():
+            conditions.clear()
+            result.setText('候補品番がありません。「候補品番のみ」を解除するか、検索条件を確認してください。' if candidate_only.isChecked() else '検索条件に該当する品番がありません。')
+            return
         if not chosen: conditions.clear(); result.setText('対象部品を選択してください。' if any(c.isEnabled() for c in checks) else '選択可能な部品がありません。手配先・選択不可理由を確認してください。'); return
         try:
             q,d,a,s,state=evaluate(chosen, minimum_quantity(conn,combo.currentText()), start.date().toPython(), duration.value() or None, WorkingCalendar.load(conn))
@@ -77,17 +84,33 @@ def show_candidates(parent, conn):
         part=combo.currentText()
         if not restoring and active_part is not None and part!=active_part:
             active_id=None; active_part=None; update.setEnabled(False); history.clear(); draft_name.clear()
-        rows[:]=[r for r in all_rows if r[5]==part]; checks.clear(); table.setRowCount(0); table.setRowCount(len(rows)); cal=WorkingCalendar.load(conn)
+        rows[:]=[r for r in all_rows if r[5]==part] if part else []
+        checks.clear(); table.setRowCount(0); table.setRowCount(len(rows))
+        minimum.setEnabled(bool(part)); save.setEnabled(bool(part)); new.setEnabled(bool(part))
+        select.setEnabled(bool(part)); clear.setEnabled(bool(part))
+        if not part:
+            minimum.setValue(0); standard.setText('標準合計LT：—'); changed(); return
+        cal=WorkingCalendar.load(conn)
         minimum.setValue(minimum_quantity(conn,part) or 0); lt,state=load_standard_lead_times(conn,[part])[part]; standard.setText(f'標準合計LT：{lt if lt is not None else "—"}日（{state}）')
         releases=released_requirement_history(conn, [(r[0],r[2],r[4],r[5]) for r in rows])
         for i,r in enumerate(rows):
-            c=QCheckBox(); checks.append(c); table.setCellWidget(i,0,c); c.setEnabled(r[0] not in blocked and not r[14] and r[11] not in ('完了','保留')); c.toggled.connect(changed)
-            for j,v in enumerate([r[2],r[4],r[7],r[10],requirement_delivery_deadline(r[10],cal),r[14],blocked.get(r[0], '個別手配進行済み・完了・保留' if not c.isEnabled() else '選択可能')],1): table.setItem(i,j,QTableWidgetItem(str(v if v is not None else '—')))
+            c=QCheckBox(); checks.append(c); table.setCellWidget(i,0,c); c.setEnabled(selectable_requirement(r,blocked)); c.toggled.connect(changed)
+            for j,v in enumerate([r[2],r[4],r[7],r[10],requirement_delivery_deadline(r[10],cal),r[14],blocked.get(r[0], '必要数量が不正' if type(r[7]) is not int or r[7]<=0 else '個別手配進行済み・完了・保留' if not c.isEnabled() else '選択可能')],1): table.setItem(i,j,QTableWidgetItem(str(v if v is not None else '—')))
             records=releases.get((r[0],r[2],r[4],r[5]),[])
             item=QTableWidgetItem(f'{len(records)}件（参考）' if records else '—'); item.setToolTip(release_history_text(records)); table.setItem(i,8,item)
         table.resizeColumnsToContents(); changed()
-    def filter_parts(*_):
-        combo.blockSignals(True); combo.clear(); combo.addItems(sorted({r[5] for r in all_rows if search.text().casefold() in r[5].casefold()})); combo.blockSignals(False); load()
+    def filter_parts(*_, refresh=False):
+        previous=combo.currentText()
+        numbers=candidate_part_numbers(all_rows,blocked,search.text(),candidates_only=candidate_only.isChecked())
+        combo.blockSignals(True)
+        combo.clear(); combo.addItems(numbers)
+        if previous in numbers: combo.setCurrentText(previous)
+        combo.blockSignals(False)
+        part_count.setText(f'{len(numbers)}品番')
+        if refresh or combo.currentText()!=previous or not previous:
+            load()
+        else:
+            calculate()
     def save_setting():
         try: save_minimum(conn,combo.currentText(),minimum.value()); calculate(); QMessageBox.information(dlg,'保存','最小まとめ手配個数を保存しました。')
         except (ValueError,sqlite3.Error) as e: QMessageBox.warning(dlg,'保存不可',str(e))
@@ -152,7 +175,10 @@ def show_candidates(parent, conn):
             restoring=True
             all_rows=fresh
             blocked=unavailable_requirements(conn)
-            search.blockSignals(True); search.clear(); search.blockSignals(False); filter_parts()
+            search.blockSignals(True); search.clear(); search.blockSignals(False)
+            if part not in candidate_part_numbers(all_rows,blocked):
+                candidate_only.blockSignals(True); candidate_only.setChecked(False); candidate_only.blockSignals(False)
+            filter_parts(refresh=True)
             idx=combo.findText(part)
             if idx<0: raise ValueError('保存した品番が現在の要求に存在しません。')
             combo.setCurrentIndex(idx)
@@ -182,14 +208,14 @@ def show_candidates(parent, conn):
             QMessageBox.information(dlg,'正式登録完了',f'{number} を登録しました。まとめ手配登録一覧で確認できます。')
             all_rows=search_requirements(conn)
             blocked=unavailable_requirements(conn)
-            load()
+            filter_parts(refresh=True)
             active_id=None; active_part=None; update.setEnabled(False)
             draft_name.clear(); baseline=fingerprint()
             history.setText(f'正式登録済み：{number}（検討案とは独立）。登録済み部品は選択できません。')
         except (ValueError,sqlite3.Error) as e: QMessageBox.warning(dlg,'登録不可',str(e))
     register.clicked.connect(register_selected)
     new.clicked.connect(lambda: persist(False)); update.clicked.connect(lambda: persist(True)); read.clicked.connect(restore)
-    combo.currentIndexChanged.connect(load); search.textChanged.connect(filter_parts); save.clicked.connect(save_setting); start.dateChanged.connect(calculate); duration.valueChanged.connect(calculate)
+    combo.currentIndexChanged.connect(load); search.textChanged.connect(filter_parts); candidate_only.toggled.connect(filter_parts); save.clicked.connect(save_setting); start.dateChanged.connect(calculate); duration.valueChanged.connect(calculate)
     select.clicked.connect(lambda: [c.setChecked(True) for c in checks if c.isEnabled()]); clear.clicked.connect(lambda: [c.setChecked(False) for c in checks]); filter_parts(); refresh_drafts(); draft_buttons(); baseline=fingerprint(); dlg.exec()
 
 

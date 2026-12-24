@@ -12,18 +12,26 @@ def is_past(value, today):
         return False
 
 
-def assembly_warning(row, pending_count, today, pending_sub_count=0):
-    warnings = []
+def assembly_alerts(row, pending_count, today, pending_sub_count=0):
+    """(label, scheduled date, severe) for outstanding assembly issues."""
+    alerts = []
     if row['state'] in ('計画', '未着手') and is_past(row['assembly_start_date'], today):
-        warnings.append('要注意：組立着手遅れ')
+        alerts.append(('要注意：組立着手遅れ', row['assembly_start_date'], False))
     if pending_count and is_past(row['parts_completion_date'], today):
-        warnings.append(f'要注意：部品集結遅れ（{pending_count}件）')
+        alerts.append((f'要注意：部品集結遅れ（{pending_count}件）', row['parts_completion_date'], False))
     if pending_sub_count and is_past(row['parts_completion_date'], today):
-        warnings.append(f'要注意：Sub Assy集結遅れ（{pending_sub_count}件）')
-    return '／'.join(warnings)
+        alerts.append((f'要注意：Sub Assy集結遅れ（{pending_sub_count}件）', row['parts_completion_date'], False))
+    finish = row['assembly_finish_date'] if 'assembly_finish_date' in row.keys() else None
+    if row['state'] != '完了' and is_past(finish, today):
+        alerts.append(('遅延：組立完了予定超過', finish, True))
+    return tuple(alerts)
 
 
-def pending_parts(tree_rows, covered, issued=None, *, include_issued=False):
+def assembly_warning(row, pending_count, today, pending_sub_count=0):
+    return '／'.join(label for label, _, _ in assembly_alerts(row, pending_count, today, pending_sub_count))
+
+
+def pending_parts(tree_rows, covered, issued=None, *, include_issued=False, include_unissued=False):
     """最終手配工程の物流状態で判定し、工程完了とは区別する。
 
     まとめ手配は未連携のため納品未確認とする。追加手配も別経路として確認する。
@@ -53,7 +61,8 @@ def pending_parts(tree_rows, covered, issued=None, *, include_issued=False):
             if route == 0 and pid in covered:
                 continue
             last = max(operations, key=lambda r: (r['process_order'], r['procurement_id']))
-            if last['procurement_status'] not in RECEIVED_STATES:
+            if (last['procurement_status'] not in RECEIVED_STATES or
+                    (include_unissued and last['procurement_status'] != '出庫済')):
                 label = '通常' if route == 0 else f'追加(ID:{route})'
                 checks.append((label, last['procurement_status'] or '未手配'))
         if checks:
@@ -62,7 +71,7 @@ def pending_parts(tree_rows, covered, issued=None, *, include_issued=False):
     return dict(by_order)
 
 
-def pending_sub_assys(conn, orders):
+def pending_sub_assys(conn, orders, *, include_unissued=False):
     """Read-only candidates using the same supply identity rules as completion.
     An absent/ambiguous planned source is a warning, never a guessed jump target.
     """
@@ -93,10 +102,10 @@ def pending_sub_assys(conn, orders):
                     raise ValueError('供給先が一致しません。')
             except ValueError as exc:
                 reason=str(exc)
-            if stage in RECEIVED_STATES and p[2]=='完了' and not reason:
+            if stage in RECEIVED_STATES and p[2]=='完了' and not reason and (not include_unissued or stage=='出庫済'):
                 continue
             name=masters.get(p[3],(None,None,None,p[1]))[3]
             items.append(dict(order_id=sid,code=p[1],name=name,state=p[2],stage=stage,
-                              reason=reason or ('組立未完了' if p[2]!='完了' else '納品未確認')))
+                              reason=reason or ('組立未完了' if p[2]!='完了' else '未出庫' if stage in RECEIVED_STATES else '納品未確認')))
         if items: result[oid]=items
     return result
