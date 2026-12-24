@@ -15,7 +15,7 @@ class PartTemplateTests(unittest.TestCase):
         self.assertTrue(self.path.read_bytes().startswith(b'\xef\xbb\xbf'))
         with self.path.open(encoding='utf-8-sig', newline='') as f: return list(csv.reader(f))
     def test_empty(self):
-        self.assertEqual(self.read(None), [['製番','組立工程ID','品番','品名','個数','図番','材質','備考']])
+        self.assertEqual(self.read(None), [['製番','組立工程ID','品番','品名','数量','図番','材質','備考']])
     def test_selected(self):
         self.assertEqual(self.read(1)[1], ['2001','ID-001','','','','','',''])
     def test_all(self):

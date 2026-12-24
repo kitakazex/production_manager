@@ -2,7 +2,7 @@
 from datetime import date, datetime
 from work_order_sources import SourceKey, SourceError, read_source, link_work_order
 from procurement_types import owner_kind
-from issue_recovery import step_issues
+from issue_recovery import step_issues, schedule_issues
 from vendor_classification import resolve_vendor_name
 
 
@@ -38,21 +38,27 @@ def _day(value):
 
 def _operations(conn, source):
     result = []
+    if source['kind'] == 'bulk':
+        start_day, due_day = _day(source.get('planned_start')), _day(source.get('planned_due'))
+        if not start_day or not due_day or start_day > due_day:
+            raise SourceError('まとめ手配の計画着手日・納品期限を確認してください。')
     for step in source['steps']:
         if isinstance(step, dict):
             seq, kind, name, vendor = (step[k] for k in ('process_order','procurement_type','processing_details','vendor'))
             pid = step['id']
-            start, finish = _day(step.get('planned_start_date')), _day(step.get('due_date'))
+            start, finish = step.get('planned_start_date'), step.get('due_date')
         else:
             seq, kind, name, vendor = step[:4]
             pid, start, finish = None, None, None
         name, vendor = ((v or '').strip() for v in (name,vendor))
         problems = step_issues(kind, name, vendor, conn=conn)
+        if isinstance(step, dict): problems.extend(schedule_issues(step))
         if problems:
             raise SourceError(f'{seq}工程：' + '、'.join(problems))
+        start, finish = _day(start), _day(finish)
         owner, who = owner_kind(kind), resolve_vendor_name(conn, vendor)
-        # 購入は調達段階として残す。元の製作工程欄は変更しない。
-        if kind == '部品購入':
+        # 購入の区分は保持し、内容が空欄の場合だけ従来の名前を補う。
+        if kind == '部品購入' and not name:
             name = '部品購入'
         if type(seq) is not int or seq < 0 or not name or (start and finish and start > finish):
             raise SourceError(f'{seq}工程：工程内容または日程が不正です。')

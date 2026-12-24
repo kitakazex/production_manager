@@ -3,6 +3,7 @@ from datetime import datetime
 import csv
 import re
 import sqlite3
+from item_master import fill_item_fields
 
 FIELDS = ('part_no', 'part_name', 'quantity', 'drawing_no', 'material', 'notes')
 
@@ -30,6 +31,7 @@ def preview_parts(conn, order_id, rows):
         if no in seen:
             errors.append((i, '入力表内で品番が重複しています。')); continue
         seen.add(no)
+        name, material = fill_item_fields(conn, no, name, material)
         valid.append((i, (no, name, int(qty.lstrip('0')), drawing, material, notes)))
     return valid, errors
 
@@ -108,6 +110,6 @@ def write_part_template(conn, path, target=None):
             raise PartEntryError('対象の生産計画が存在しません。')
     with open(path, 'w', encoding='utf-8-sig', newline='') as f:
         writer = csv.writer(f)
-        writer.writerow(['製番','組立工程ID','品番','品名','個数','図番','材質','備考'])
+        writer.writerow(['製番','組立工程ID','品番','品名','数量','図番','材質','備考'])
         for prod, assembly in rows:
             writer.writerow([prod, assembly, '', '', '', '', '', ''])

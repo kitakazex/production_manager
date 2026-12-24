@@ -29,12 +29,13 @@ class IssueTests(unittest.TestCase):
             return self.issue(key,no,qty)
     def test_four_types(self):
         keys=[SourceKey('individual',2),SourceKey('individual_additional',1,self.f.add_ind()),SourceKey('bulk',1),SourceKey('bulk_additional',self.f.add_bulk())]
+        with self.c: self.c.execute("UPDATE procurements SET planned_start_date='2026-12-13',due_date='2026-12-14' WHERE is_additional=1")
         for i,k in enumerate(keys):
             oid=self.issue(k,str(i)); self.assertEqual(get_work_order_source(self.c,oid),read_source(self.c,k))
             self.assertEqual(issued_quantity(self.c,k),read_source(self.c,k)['quantity'])
             row=self.c.execute('SELECT work_state,completed_on,planned_start_date,planned_finish_date FROM mes_work_order_operations WHERE work_order_id=?',(oid,)).fetchone()
             self.assertEqual(tuple(row[:2]),('未着手',None))
-            self.assertEqual(tuple(row[2:]),('2026-12-10','2026-12-12') if i==0 else (None,None))
+            self.assertEqual(tuple(row[2:]),('2026-12-10','2026-12-12') if i==0 else ('2026-12-13','2026-12-14') if i==1 else (None,None))
         self.assertEqual(self.c.execute('PRAGMA foreign_key_check').fetchall(),[])
     def test_split_and_limit(self):
         k=SourceKey('bulk',1)
@@ -96,7 +97,7 @@ class IssueTests(unittest.TestCase):
         with self.c:
             self.c.execute("UPDATE procurements SET procurement_type='社外製作',vendor='会社B',processing_details='切断' WHERE part_id=2")
             for seq,kind,process,vendor in [(20,'社内製作','穴あけ','作業区A'),(30,'部品購入','','会社B')]:
-                self.c.execute("INSERT INTO procurements(part_id,process_order,procurement_type,processing_details,vendor,created_at,updated_at) VALUES(2,?,?,?,?, 't','t')",(seq,kind,process,vendor))
+                self.c.execute("INSERT INTO procurements(part_id,process_order,procurement_type,processing_details,vendor,created_at,updated_at,planned_start_date,due_date) VALUES(2,?,?,?,?, 't','t','2026-12-10','2026-12-12')",(seq,kind,process,vendor))
         before=read_source(self.c,k)
         oid=self.issue(k)
         actual=self.c.execute('SELECT process_order,process_name,owner_kind,owner_name,work_state FROM mes_work_order_operations WHERE work_order_id=? ORDER BY process_order',(oid,)).fetchall()
@@ -130,13 +131,13 @@ class IssueTests(unittest.TestCase):
         with self.c: self.c.execute("UPDATE procurements SET procurement_type='部品購入',processing_details='旧記録' WHERE part_id=2")
         before=read_source(self.c,k)
         oid=self.issue(k)
-        self.assertEqual(self.c.execute('SELECT process_name FROM mes_work_order_operations WHERE work_order_id=?',(oid,)).fetchone()[0],'部品購入')
+        self.assertEqual(self.c.execute('SELECT process_name FROM mes_work_order_operations WHERE work_order_id=?',(oid,)).fetchone()[0],'旧記録')
         self.assertEqual(read_source(self.c,k),before)
 
     def test_missing_manufacturing_process(self):
         k=SourceKey('individual',2)
         with self.c: self.c.execute("UPDATE procurements SET processing_details='' WHERE part_id=2")
-        with self.assertRaisesRegex(SourceError,'製作工程未入力'): self.issue(k)
+        with self.assertRaisesRegex(SourceError,'加工内容未入力'): self.issue(k)
 
     def test_missing_vendor(self):
         k=SourceKey('individual',2)

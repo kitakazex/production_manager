@@ -50,6 +50,12 @@ def show_issue_dialog(parent, conn, selection, *, edit_step=None, add_step=None)
         if source:
             lines += [f"製番：{source.get('production_no',source.get('order_no',''))}　組立工程：{source.get('assembly_process','まとめ手配')}",
                       f"品番：{source['part_no']}　手配数量：{source['quantity']}　指示済：{source['quantity']-remaining}　未指示：{remaining}"]
+        if source and key.kind == 'bulk':
+            lines.append(f"まとめ手配計画：{source.get('planned_start') or '未設定'} ～ {source.get('planned_due') or '未設定'}（工程別日程は未管理）")
+        elif source and key.kind == 'bulk_additional':
+            lines.append('追加まとめ手配の工程別日程管理は未対応です。通常まとめ手配の日程を流用しません。')
+        elif source and key.kind.startswith('individual'):
+            lines.append('全工程の計画納期が必要です。着手予定日は設定されている場合に引き継ぎます。')
         lines += [f'{seq}：{name} / {owner} {who} / {start or "未設定"} ～ {finish or "未設定"}' for seq,name,owner,who,start,finish,pid in ops]
         lines.append('判定：'+issue_status(source, remaining, error))
         if error and error != FULLY_ISSUED:

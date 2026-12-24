@@ -1,5 +1,6 @@
 """Read-only work order search; source identity is resolved by explicit links."""
 import unicodedata
+from item_master import has_table
 
 
 def _normalize(value):
@@ -19,6 +20,10 @@ def source_part_names(conn):
         WHERE s.kind IN ('bulk', 'bulk_additional')
     '''):
         names.setdefault(oid, []).append(name)
+    if has_table(conn,'item_masters') and has_table(conn,'mes_work_orders'):
+        for oid,name in conn.execute('SELECT w.id,m.part_name FROM mes_work_orders w JOIN item_masters m ON m.part_no=w.part_no'):
+            if not any(v and str(v).strip() for v in names.get(oid,())):
+                names[oid]=[name]
     return names
 
 
@@ -32,3 +37,9 @@ def filter_work_orders(rows, source_labels, part_names, query):
         if all(any(term in field for field in searchable) for term in terms):
             result.append(row)
     return result
+
+
+def display_part_names(names):
+    """Display distinct linked names; master names supplement missing linked names."""
+    unique = sorted({str(name).strip() for name in names if name and str(name).strip()})
+    return '、'.join(unique) if unique else '—'

@@ -19,16 +19,18 @@ class ProcurementStepEditTests(unittest.TestCase):
 
     def test_explicit_conversion(self):
         self.assertEqual(edited_definition('社外製作', '切削', '加工', '切削'), ('社外製作', '切削'))
-        self.assertEqual(edited_definition('部品購入', '材料調達', '材料', '材料調達'), ('部品購入', ''))
+        self.assertEqual(edited_definition('部品購入', '材料調達', '材料', '材料調達'), ('部品購入', '材料調達'))
 
-    def test_purchase_disabled(self):
-        self.assertFalse(process_editable('部品購入'))
+    def test_purchase_enabled(self):
+        self.assertTrue(process_editable('部品購入'))
         self.assertTrue(process_editable('社内製作'))
         self.assertTrue(process_editable('社外製作'))
-        self.assertEqual(edited_definition('部品購入', '切削'), ('部品購入', ''))
+        self.assertEqual(edited_definition('部品購入', '購入・受入'), ('部品購入', '購入・受入'))
 
-    def test_existing_purchase_anomaly_preserved(self):
-        self.assertEqual(edited_definition('部品購入', '', '部品購入', '旧工程'), ('部品購入', '旧工程'))
+    def test_existing_purchase_content_editable(self):
+        self.assertEqual(edited_definition('部品購入', '旧工程', '部品購入', '旧工程'), ('部品購入', '旧工程'))
+        self.assertEqual(edited_definition('部品購入', '受入検査', '部品購入', '旧工程'), ('部品購入', '受入検査'))
+        self.assertEqual(edited_definition('部品購入', '', '部品購入', '旧工程'), ('部品購入', ''))
 
     def test_unset_is_not_default_manufacturing(self):
         self.assertEqual(edited_definition('', ''), ('', ''))

@@ -75,3 +75,53 @@ def selected_route_progress(rows, completed_ids, status_progress, started_ids, *
         return label, RouteProgress(None, 'まとめ手配・未連携')
     items = [r for r in rows if (r['route_id'] or 0) == route]
     return label, route_progress(items, completed_ids, status_progress, started_ids)
+
+
+def normal_part_progress_index(tree_rows, procurement_rows, completed_ids,
+                               status_progress, started_ids, covered, issued_counts):
+    """One normal supply lifecycle per required part, independent of extra routes.
+
+    For bulk demands only actual issue of the full demand proves completion;
+    the supply's delivery alone does not prove the demand's logistics state.
+    """
+    groups = {}
+    for r in procurement_rows:
+        if not r['is_additional'] and (r['route_id'] or 0) == 0:
+            groups.setdefault(r['part_id'], []).append(r)
+    result = {}
+    for r in tree_rows:
+        pid = r['part_id']
+        if pid is None or pid in result:
+            continue
+        if pid in covered:
+            required = next((d['quantity'] for d in covered[pid]['demands']
+                             if d['part_id'] == pid), 0)
+            if required > 0 and issued_counts.get(pid, 0) >= required:
+                result[pid] = RouteProgress(100, '出庫済')
+            else:
+                result[pid] = RouteProgress(None, 'まとめ手配・出庫未完了')
+        else:
+            result[pid] = route_progress(groups.get(pid, ()), completed_ids,
+                                         status_progress, started_ids)
+    return result
+
+
+def aggregate_progress(values):
+    """Unknown is not zero; never round an incomplete aggregate up to 100."""
+    values = list(values)
+    if not values:
+        return 0
+    if any(v is None for v in values):
+        return None
+    return 100 if all(v == 100 for v in values) else min(99, round(sum(values)/len(values)))
+
+
+def order_progress_index(tree_rows, part_summaries):
+    """Aggregate unique normal part demands per order, not individual steps."""
+    groups = {}
+    for r in tree_rows:
+        parts = groups.setdefault(r['order_id'], set())
+        if r['part_id'] is not None:
+            parts.add(r['part_id'])
+    return {oid: aggregate_progress(part_summaries[pid].percent for pid in parts)
+            for oid, parts in groups.items()}

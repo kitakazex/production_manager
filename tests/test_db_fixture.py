@@ -6,6 +6,7 @@ Each call creates an independent in-memory database with fictional rows.
 import sqlite3
 from additional_procurement_schema import ensure_additional_procurement_schema
 from assembly_master_store import ensure_assembly_master_tables
+from item_master import ensure_item_master
 from assembly_plan_expansion import ensure_assembly_plan_links
 
 BASE_SCHEMA = """
@@ -100,6 +101,7 @@ def make_test_db(*, row_factory=None):
         conn.executescript(BASE_SCHEMA)
         ensure_additional_procurement_schema(conn)
         ensure_assembly_master_tables(conn)
+        ensure_item_master(conn)
         ensure_assembly_plan_links(conn)
         conn.executescript("""
         INSERT INTO assembly_process_masters(id,series,assembly_process,process_order,process_name,lead_time_days,created_at,updated_at)

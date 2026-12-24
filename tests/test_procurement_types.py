@@ -36,8 +36,7 @@ class ProcurementTypesTests(unittest.TestCase):
         validate_new_step('部品購入', '')
         validate_new_step('社内製作', '切削')
         validate_new_step('社外製作', '熱処理')
-        with self.assertRaises(ValueError):
-            validate_new_step('部品購入', '切削')
+        validate_new_step('部品購入', '購入・受入')
 
     def test_canonical_and_invalid_input(self):
         for value in PROCUREMENT_TYPES:

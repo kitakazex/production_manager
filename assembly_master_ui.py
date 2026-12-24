@@ -1,5 +1,6 @@
 """機種別組立工程マスタのGUI（初期段階はマスタ保守のみ）。"""
 from __future__ import annotations
+from tabular_entry_ui import TabularEntryEditor
 
 import sqlite3
 from PySide6.QtCore import Qt
@@ -228,14 +229,12 @@ class AssemblyMastersWidget(QWidget):
     def import_paste(self):
         dlg = QDialog(self)
         dlg.setWindowTitle('組立工程マスタ：Excel貼り付け')
-        dlg.resize(850, 420)
+        dlg.resize(1150, 600)
         layout = QVBoxLayout(dlg)
-        label = QLabel('Excelの見出し行を含む範囲をコピーして貼り付けてください。新規登録専用です。工程IDは空欄にしてください。\n必須：機種、標準工程順、工程名、標準組立LT（日）')
+        label = QLabel('直接入力またはExcelから貼り付けてください。新規登録専用です。工程IDは空欄でも可（入力時はファイル内参照用）。供給先Assyは工程IDまたは同一機種の一意な後工程Assy名を指定できます。\n必須：機種、標準工程順、工程名、標準組立LT（日）\n組立区分：Sub Assy / Assy。供給先Assyは例：総合組立 または ID-002。')
         label.setWordWrap(True)
         layout.addWidget(label)
-        editor = QTextEdit()
-        editor.setAcceptRichText(False)
-        editor.setPlaceholderText('\t'.join(HEADERS))
+        editor = TabularEntryEditor(("工程ID", *HEADERS))
         layout.addWidget(editor)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dlg.accept)
@@ -250,16 +249,16 @@ class AssemblyMastersWidget(QWidget):
     def _preview_import(self, rows):
         dlg = QDialog(self)
         dlg.setWindowTitle('組立工程マスタ：新規登録確認')
-        dlg.resize(1050, 480)
+        dlg.resize(1280, 480)
         layout = QVBoxLayout(dlg)
-        layout.addWidget(QLabel(f'{len(rows)}工程を新規登録します。工程IDは自動採番。既存マスタ・生産計画は更新しません。'))
-        table = QTableWidget(len(rows), len(HEADERS))
-        table.setHorizontalHeaderLabels(list(HEADERS))
+        layout.addWidget(QLabel(f'{len(rows)}行を確認し、重複工程はスキップします。工程IDは自動採番（入力IDは参照用）。既存マスタ・生産計画は更新しません。'))
+        table = QTableWidget(len(rows), len(HEADERS)+1)
+        table.setHorizontalHeaderLabels(["工程ID（入力）", *HEADERS])
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         for i, row in enumerate(rows):
-            for j, key in enumerate(KEYS):
-                value = row[key]
+            for j, key in enumerate(("source_id", *KEYS)):
+                value = row.get(key)
                 table.setItem(i, j, QTableWidgetItem('未設定' if value is None else str(value)))
         layout.addWidget(table)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -268,9 +267,10 @@ class AssemblyMastersWidget(QWidget):
         buttons.rejected.connect(dlg.reject)
         layout.addWidget(buttons)
         if dlg.exec() == QDialog.Accepted:
-            ids = register_rows(self.db.conn, rows)
+            skipped=[]
+            ids = register_rows(self.db.conn, rows, skipped=skipped)
             self.on_change()
-            QMessageBox.information(self, '登録結果', f'{len(ids)}工程を登録しました。')
+            QMessageBox.information(self, '登録結果', f'新規 {len(ids)}件、重複スキップ {len(skipped)}件。'+('\n'+'\n'.join(skipped[:20]) if skipped else ''))
 
     def edit_schedule_batch(self):
         item_id = self.selected_id()
